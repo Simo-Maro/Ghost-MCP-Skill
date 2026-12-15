@@ -25,7 +25,7 @@ export function registerMediaTools(
     {
       title: 'Upload Image',
       description:
-        'Upload a local image to Ghost Admin API for use as a Feature Image or inline visual. By default (optimize: true), converts static raster images (including .avif) to WebP (maxWidth: 1600, quality: 82, auto-oriented, EXIF stripped) while passing through SVG, multi-frame animated GIF/WebP, and ICO (for purpose="icon") untouched.',
+        'Upload a local image to Ghost Admin API for use as a Feature Image or inline visual. All metadata (EXIF, XMP, IPTC, ICC, C2PA) is stripped on every non-ICO path, SVGs are sanitized and rejected on active content, and video/audio files are rejected. By default (optimize: true), converts static and animated raster images (including .avif and animated GIF/WebP) to WebP (maxWidth: 1600, quality: 82). ICO (for purpose="icon") passes through unchanged with metadataStripped: false.',
       inputSchema: z.object({
         filePath: z.string().min(1).describe('Local filesystem path to the image file.'),
         purpose: z
@@ -46,7 +46,9 @@ export function registerMediaTools(
           .boolean()
           .optional()
           .default(true)
-          .describe('Convert static rasters to WebP with EXIF stripped (default: true). Set false to upload Ghost-compatible files raw.'),
+          .describe(
+            'Convert static and animated rasters to WebP with all metadata stripped (default: true). Set false to preserve original Ghost-compatible format and dimensions while still re-encoding via sharp to strip all metadata.',
+          ),
         maxWidth: z
           .number()
           .int()
@@ -70,6 +72,7 @@ export function registerMediaTools(
         filename: z.string(),
         mimeType: z.string(),
         optimized: z.boolean(),
+        metadataStripped: z.boolean(),
         passthroughReason: z.string().optional(),
         originalBytes: z.number(),
         finalBytes: z.number(),
@@ -110,6 +113,7 @@ export function registerMediaTools(
           filename: prepared.filename,
           mimeType: prepared.mimeType,
           optimized: prepared.optimized,
+          metadataStripped: prepared.metadataStripped,
           ...(prepared.passthroughReason ? { passthroughReason: prepared.passthroughReason } : {}),
           originalBytes: prepared.originalBytes,
           finalBytes: prepared.finalBytes,

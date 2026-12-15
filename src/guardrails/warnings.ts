@@ -1,3 +1,9 @@
+import {
+  HOSTED_AV_ATTR_REGEX,
+  HOSTED_AV_ERROR,
+  HOSTED_AV_URL_REGEX,
+} from './media-policy.js';
+
 export interface ContentWarning {
   code: string;
   severity: 'warning' | 'info';
@@ -21,6 +27,62 @@ export class ValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ValidationError';
+  }
+}
+
+const HOSTED_AV_HTML_PATTERNS: RegExp[] = [
+  /<video\b/i,
+  /<audio\b/i,
+  /\bkg-video-card\b/i,
+  /\bkg-audio-card\b/i,
+  /\/content\/media\//i,
+  HOSTED_AV_ATTR_REGEX,
+];
+
+function assertNoHostedAudioVideoHtml(html: string): void {
+  for (const pattern of HOSTED_AV_HTML_PATTERNS) {
+    if (pattern.test(html)) {
+      throw new ValidationError(HOSTED_AV_ERROR);
+    }
+  }
+}
+
+function assertNoHostedAudioVideoLexical(node: unknown): void {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      assertNoHostedAudioVideoLexical(item);
+    }
+    return;
+  }
+
+  if (!node || typeof node !== 'object') {
+    return;
+  }
+
+  const record = node as Record<string, unknown>;
+  if (typeof record.type === 'string') {
+    const typeLower = record.type.toLowerCase();
+    if (typeLower === 'video' || typeLower === 'audio') {
+      throw new ValidationError(HOSTED_AV_ERROR);
+    }
+  }
+
+  if (typeof record.html === 'string' && record.html.length > 0) {
+    assertNoHostedAudioVideoHtml(record.html);
+  }
+
+  if (typeof record.src === 'string' && HOSTED_AV_URL_REGEX.test(record.src)) {
+    throw new ValidationError(HOSTED_AV_ERROR);
+  }
+
+  if (typeof record.url === 'string' && HOSTED_AV_URL_REGEX.test(record.url)) {
+    throw new ValidationError(HOSTED_AV_ERROR);
+  }
+
+  for (const value of Object.values(record)) {
+    if (value && typeof value === 'object') {
+      assertNoHostedAudioVideoLexical(value);
+    }
   }
 }
 
@@ -74,15 +136,21 @@ export function assertContentInvariants(input: ContentValidationInput): void {
     }
   }
 
+  if (typeof input.html === 'string' && input.html.length > 0) {
+    assertNoHostedAudioVideoHtml(input.html);
+  }
+
   if (typeof input.lexical === 'string') {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(input.lexical) as unknown;
+      parsed = JSON.parse(input.lexical) as unknown;
       if (!parsed || typeof parsed !== 'object') {
         throw new Error('Not a JSON object');
       }
     } catch {
       throw new ValidationError('Field "lexical" must be a valid JSON string.');
     }
+    assertNoHostedAudioVideoLexical(parsed);
   }
 }
 
@@ -101,6 +169,8 @@ const GENERIC_ANCHORS = new Set([
   'this link',
 ]);
 const PLACEHOLDER_REGEX = /\b(?:TODO|TBD|FIXME|lorem\s+ipsum|coming\s+soon)\b/i;
+const CODE_BLOCK_REGEX = /<pre\b[^>]*>[\s\S]*?<\/pre>|<code\b[^>]*>[\s\S]*?<\/code>/gi;
+const EM_DASH_REGEX = /—|&mdash;|&#8212;|&#x2014;/gi;
 
 export function analyzeContentWarnings(input: {
   title?: string | null;
@@ -178,6 +248,26 @@ export function analyzeContentWarnings(input: {
         severity: 'warning',
         message: `Found generic link anchor text (${Array.from(genericAnchorsFound).join(', ')}). Use descriptive anchor text instead.`,
       });
+    }
+
+    const visibleText = html
+      .replace(CODE_BLOCK_REGEX, ' ')
+      .replace(/<[^>]+>/g, ' ');
+    const emDashMatches = visibleText.match(EM_DASH_REGEX) ?? [];
+    const emDashCount = emDashMatches.length;
+    if (emDashCount > 0) {
+      const wordCount = visibleText
+        .replace(EM_DASH_REGEX, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean).length;
+      if (emDashCount >= 3 || emDashCount * 300 > wordCount) {
+        warnings.push({
+          code: 'EM_DASH_OVERUSE',
+          severity: 'info',
+          message: `Found ${emDashCount} em dash(es) in body text (~${wordCount} words). Prefer commas, colons, parentheses, or full stops to keep prose natural.`,
+        });
+      }
     }
   }
 

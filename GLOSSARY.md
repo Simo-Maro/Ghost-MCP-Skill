@@ -25,7 +25,7 @@ A taxonomy label attached to Posts or Pages; public Tags generate archive pages,
 _Avoid_: Category, label, topic
 
 **Editorial Profile**:
-A Site-specific brief capturing a Site's niche, target audience, language, editorial voice, and authorship identity.
+A Site-specific brief capturing a Site's niche, target audience, language and register, editorial voice and phrases to avoid, authorship identity, and preferred Embed hosts.
 _Avoid_: Blog config, persona file, prompt file
 
 **Feature Image**:
@@ -35,3 +35,7 @@ _Avoid_: Cover image, hero banner, thumbnail
 **Readiness Audit**:
 A read-only evaluation of a Site's Pages, metadata, Tags, author completeness, and public crawler files against SEO and Google AdSense prerequisites.
 _Avoid_: Site check, health check, lint report
+
+**Embed**:
+A video or audio item hosted on an external platform (such as YouTube or SoundCloud) and shown in a Post or Page by link; never uploaded to the Site.
+_Avoid_: video upload, media file, attachment

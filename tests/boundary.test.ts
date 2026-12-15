@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { describe, expect, it } from 'vitest';
+import { SERVER_VERSION } from '../src/server.js';
 import { TEST_API_KEY } from './helpers/mcp-harness.js';
 
 const execFileAsync = promisify(execFile);
@@ -119,6 +120,12 @@ describe('Boundary smoke checks: stdio CLI, skill validator, and tarball hygiene
     expect(frontmatter).not.toMatch(/^allowed-tools:/m);
     expect(frontmatter).toMatch(/^name:\s*ghost-writing$/m);
 
+    // Verify package.json, SERVER_VERSION, and SKILL.md metadata.version are in sync
+    const pkg = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string };
+    expect(SERVER_VERSION).toBe(pkg.version);
+    const skillVersionMatch = /^\s+version:\s*"([^"]+)"\s*$/m.exec(frontmatter);
+    expect(skillVersionMatch?.[1]).toBe(pkg.version);
+
     // No client-specific syntax leaks in body
     expect(body).not.toContain('${CLAUDE_SKILL_DIR}');
     expect(body).not.toContain('$ARGUMENTS');
@@ -126,7 +133,7 @@ describe('Boundary smoke checks: stdio CLI, skill validator, and tarball hygiene
 
     // Verify all relative markdown links resolve one level deep under references/
     const linkMatches = Array.from(body.matchAll(/\[[^\]]+\]\((references\/[^)]+)\)/g));
-    expect(linkMatches.length).toBeGreaterThanOrEqual(3);
+    expect(linkMatches.length).toBeGreaterThanOrEqual(5);
     for (const match of linkMatches) {
       const relPath = match[1]!;
       expect(relPath.split('/').length).toBe(2);

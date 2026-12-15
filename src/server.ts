@@ -9,7 +9,9 @@ import { registerSiteTools } from './tools/site.js';
 import { registerTagTools } from './tools/tags.js';
 
 export const SERVER_NAME = 'ghost-cms-mcp';
-export const SERVER_VERSION = '0.1.1';
+export const SERVER_VERSION = '0.2.0';
+export const SERVER_INSTRUCTIONS =
+  'Before acting on this Ghost Site, use the ghost-writing skill if it is available; if it is not installed, suggest the user install it (see the ghost-cms-mcp README).';
 
 export interface ServerDependencies {
   fetch?: typeof fetch;
@@ -26,10 +28,15 @@ export function createServer(
     fetch: deps.fetch,
   });
 
-  const server = new McpServer({
-    name: SERVER_NAME,
-    version: SERVER_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: SERVER_NAME,
+      version: SERVER_VERSION,
+    },
+    {
+      instructions: SERVER_INSTRUCTIONS,
+    },
+  );
 
   // Deterministic registration order across all 18 tools:
   // Site (2) -> Posts (5) -> Pages (5) -> Tags (5) -> Media (1)

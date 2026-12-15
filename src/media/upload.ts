@@ -1,6 +1,12 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, relative, resolve } from 'node:path';
 import type sharpNamespace from 'sharp';
+import {
+  AUDIO_EXTENSIONS,
+  HOSTED_AV_ERROR,
+  VIDEO_EXTENSIONS,
+} from '../guardrails/media-policy.js';
+import { sanitizeSvgBuffer } from './svg.js';
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 export const DEFAULT_MAX_WIDTH = 1600;
@@ -25,6 +31,7 @@ export interface PreparedImage {
   filename: string;
   mimeType: string;
   optimized: boolean;
+  metadataStripped: boolean;
   passthroughReason?: string;
   originalBytes: number;
   finalBytes: number;
@@ -39,12 +46,22 @@ export class MediaValidationError extends Error {
   }
 }
 
-type DetectedFormat = 'svg' | 'ico' | 'avif' | 'gif' | 'webp' | 'png' | 'jpeg' | 'tiff' | 'unknown';
+type DetectedFormat =
+  | 'svg'
+  | 'ico'
+  | 'avif'
+  | 'gif'
+  | 'webp'
+  | 'png'
+  | 'jpeg'
+  | 'tiff'
+  | 'video'
+  | 'audio'
+  | 'unknown';
 
-const FORMAT_META: Record<
-  Exclude<DetectedFormat, 'unknown'>,
-  { mime: string; ext: string }
-> = {
+type SupportedImageFormat = Exclude<DetectedFormat, 'video' | 'audio' | 'unknown'>;
+
+const FORMAT_META: Record<SupportedImageFormat, { mime: string; ext: string }> = {
   svg: { mime: 'image/svg+xml', ext: '.svg' },
   ico: { mime: 'image/x-icon', ext: '.ico' },
   avif: { mime: 'image/avif', ext: '.avif' },
@@ -54,6 +71,20 @@ const FORMAT_META: Record<
   jpeg: { mime: 'image/jpeg', ext: '.jpg' },
   tiff: { mime: 'image/tiff', ext: '.tiff' },
 };
+
+const VIDEO_FTYP_BRANDS = new Set([
+  'isom',
+  'iso2',
+  'mp41',
+  'mp42',
+  'avc1',
+  'qt  ',
+  'M4V ',
+  'm4v ',
+  'dash',
+]);
+
+const AUDIO_FTYP_BRANDS = new Set(['M4A ', 'm4a ']);
 
 function detectFormat(buffer: Buffer, filePath: string): DetectedFormat {
   // Check magic bytes first
@@ -88,16 +119,18 @@ function detectFormat(buffer: Buffer, filePath: string): DetectedFormat {
     }
   }
 
-  // WebP: RIFF....WEBP
-  if (
-    buffer.length >= 12 &&
-    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'webp';
+  // WebP / WAV: RIFF....WEBP or RIFF....WAVE
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF') {
+    const riffType = buffer.subarray(8, 12).toString('ascii');
+    if (riffType === 'WEBP') {
+      return 'webp';
+    }
+    if (riffType === 'WAVE') {
+      return 'audio';
+    }
   }
 
-  // AVIF: ....ftypavif / ftypavis
+  // ISO BMFF (ftyp): check AVIF first, then video/audio brands (leaving HEIC brands out)
   if (buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
     const brand = buffer.subarray(8, 12).toString('ascii');
     if (brand === 'avif' || brand === 'avis' || brand === 'mif1') {
@@ -106,6 +139,41 @@ function detectFormat(buffer: Buffer, filePath: string): DetectedFormat {
         return 'avif';
       }
     }
+    if (AUDIO_FTYP_BRANDS.has(brand)) {
+      return 'audio';
+    }
+    if (VIDEO_FTYP_BRANDS.has(brand) || brand.toLowerCase().startsWith('3gp')) {
+      return 'video';
+    }
+  }
+
+  // WebM / MKV (EBML): 1A 45 DF A3
+  if (
+    buffer.length >= 4 &&
+    buffer[0] === 0x1a &&
+    buffer[1] === 0x45 &&
+    buffer[2] === 0xdf &&
+    buffer[3] === 0xa3
+  ) {
+    return 'video';
+  }
+
+  // MP3 (ID3 tag or MPEG audio frame sync FF Ex / FF Fx; JPEG FF D8 already matched above)
+  if (
+    (buffer.length >= 3 && buffer.subarray(0, 3).toString('ascii') === 'ID3') ||
+    (buffer.length >= 2 && buffer[0] === 0xff && (buffer[1]! & 0xe0) === 0xe0)
+  ) {
+    return 'audio';
+  }
+
+  // Ogg: OggS
+  if (buffer.length >= 4 && buffer.subarray(0, 4).toString('ascii') === 'OggS') {
+    return 'audio';
+  }
+
+  // FLAC: fLaC
+  if (buffer.length >= 4 && buffer.subarray(0, 4).toString('ascii') === 'fLaC') {
+    return 'audio';
   }
 
   // SVG: XML/text starting with <svg or <?xml ... <svg
@@ -116,6 +184,12 @@ function detectFormat(buffer: Buffer, filePath: string): DetectedFormat {
 
   // Fallback to extension
   const ext = extname(filePath).toLowerCase();
+  if (VIDEO_EXTENSIONS.has(ext)) {
+    return 'video';
+  }
+  if (AUDIO_EXTENSIONS.has(ext)) {
+    return 'audio';
+  }
   switch (ext) {
     case '.svg':
       return 'svg';
@@ -203,6 +277,10 @@ export async function prepareImageForUpload(
   const detected = detectFormat(rawBuffer, resolvedPath);
   const desiredName = options.filename ?? basename(resolvedPath);
 
+  if (detected === 'video' || detected === 'audio') {
+    throw new MediaValidationError(HOSTED_AV_ERROR);
+  }
+
   if (detected === 'unknown') {
     throw new MediaValidationError(
       `Unsupported or unrecognized image format for "${options.filePath}". Supported inputs: JPEG, PNG, WebP, GIF, SVG, AVIF (auto-converted to WebP), TIFF, and ICO (for purpose="icon").`,
@@ -215,7 +293,38 @@ export async function prepareImageForUpload(
     );
   }
 
-  // Raw passthrough mode (optimize: false)
+  // Sanitize SVG for both optimize=true and optimize=false without loading sharp
+  if (detected === 'svg') {
+    const sanitized = sanitizeSvgBuffer(rawBuffer, (msg) => new MediaValidationError(msg));
+    const meta = FORMAT_META.svg;
+    return {
+      buffer: sanitized,
+      filename: sanitizeFilename(desiredName, meta.ext),
+      mimeType: meta.mime,
+      optimized: false,
+      metadataStripped: true,
+      passthroughReason: 'svg_sanitized',
+      originalBytes: rawBuffer.length,
+      finalBytes: sanitized.length,
+    };
+  }
+
+  // ICO passthrough (purpose="icon" only; libvips/sharp cannot decode ICO)
+  if (detected === 'ico') {
+    const meta = FORMAT_META.ico;
+    return {
+      buffer: rawBuffer,
+      filename: sanitizeFilename(desiredName, meta.ext),
+      mimeType: meta.mime,
+      optimized: false,
+      metadataStripped: false,
+      passthroughReason: 'ico_passthrough',
+      originalBytes: rawBuffer.length,
+      finalBytes: rawBuffer.length,
+    };
+  }
+
+  // Reject raw formats unsupported by Ghost Admin API when optimize=false
   if (!optimize) {
     if (detected === 'avif') {
       throw new MediaValidationError(
@@ -227,33 +336,9 @@ export async function prepareImageForUpload(
         'Ghost Admin API rejects raw .tiff uploads. Retry with optimize: true (the default) to automatically convert TIFF to WebP.',
       );
     }
-    const meta = FORMAT_META[detected];
-    return {
-      buffer: rawBuffer,
-      filename: sanitizeFilename(desiredName, meta.ext),
-      mimeType: meta.mime,
-      optimized: false,
-      passthroughReason: 'optimize=false',
-      originalBytes: rawBuffer.length,
-      finalBytes: rawBuffer.length,
-    };
   }
 
-  // Passthrough SVG and ICO without touching sharp
-  if (detected === 'svg' || detected === 'ico') {
-    const meta = FORMAT_META[detected];
-    return {
-      buffer: rawBuffer,
-      filename: sanitizeFilename(desiredName, meta.ext),
-      mimeType: meta.mime,
-      optimized: false,
-      passthroughReason: `${detected}_passthrough`,
-      originalBytes: rawBuffer.length,
-      finalBytes: rawBuffer.length,
-    };
-  }
-
-  // Lazy-load sharp only when optimization is actually needed
+  // Lazy-load sharp for all raster images (both optimize=true and optimize=false strip metadata)
   const loadSharp: SharpLoader =
     options.loadSharp ?? (() => import('sharp') as Promise<{ default: typeof sharpNamespace }>);
 
@@ -264,44 +349,79 @@ export async function prepareImageForUpload(
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     throw new MediaValidationError(
-      `Failed to load native image optimizer ("sharp"): ${reason}. Retry upload_image with optimize: false to upload Ghost-compatible files (JPEG, PNG, WebP, GIF, SVG) directly without optimization.`,
+      `Metadata stripping requires the native "sharp" module, which failed to load: ${reason}. Reinstall or rebuild "sharp" for this platform; nothing was uploaded.`,
     );
   }
 
-  // Check for multi-frame animated GIF or WebP
-  if (detected === 'gif' || detected === 'webp') {
-    const metaInfo = await sharpFn(rawBuffer, { animated: true }).metadata();
-    if ((metaInfo.pages ?? 1) > 1) {
-      const meta = FORMAT_META[detected];
-      return {
-        buffer: rawBuffer,
-        filename: sanitizeFilename(desiredName, meta.ext),
-        mimeType: meta.mime,
-        optimized: false,
-        passthroughReason: `animated_${detected}_passthrough`,
-        originalBytes: rawBuffer.length,
-        finalBytes: rawBuffer.length,
-        width: metaInfo.width,
-        height: metaInfo.pageHeight ?? metaInfo.height,
-      };
+  return encodeRasterWithSharp(sharpFn, {
+    rawBuffer,
+    detected,
+    desiredName,
+    optimize,
+    maxWidth,
+    quality,
+  });
+}
+
+type RasterFormat = Exclude<SupportedImageFormat, 'svg' | 'ico'>;
+
+async function encodeRasterWithSharp(
+  sharpFn: typeof sharpNamespace,
+  params: {
+    rawBuffer: Buffer;
+    detected: RasterFormat;
+    desiredName: string;
+    optimize: boolean;
+    maxWidth: number;
+    quality: number;
+  },
+): Promise<PreparedImage> {
+  const { rawBuffer, detected, desiredName, optimize, maxWidth, quality } = params;
+  const pages =
+    detected === 'gif' || detected === 'webp'
+      ? ((await sharpFn(rawBuffer, { animated: true }).metadata()).pages ?? 1)
+      : 1;
+  const isAnimated = pages > 1;
+
+  let pipeline: ReturnType<typeof sharpNamespace>;
+  let targetMeta: { mime: string; ext: string };
+
+  if (!optimize) {
+    targetMeta = FORMAT_META[detected];
+    if (detected === 'gif') {
+      pipeline = sharpFn(rawBuffer, { animated: true }).gif();
+    } else if (detected === 'webp') {
+      pipeline = isAnimated
+        ? sharpFn(rawBuffer, { animated: true }).webp({ quality: 92 })
+        : sharpFn(rawBuffer).rotate().webp({ quality: 92 });
+    } else if (detected === 'png') {
+      pipeline = sharpFn(rawBuffer).rotate().png();
+    } else {
+      pipeline = sharpFn(rawBuffer).rotate().jpeg({ quality: 92 });
     }
+  } else {
+    targetMeta = FORMAT_META.webp;
+    pipeline = isAnimated
+      ? sharpFn(rawBuffer, { animated: true })
+          .resize({ width: maxWidth, withoutEnlargement: true })
+          .webp({ quality })
+      : sharpFn(rawBuffer)
+          .rotate()
+          .resize({ width: maxWidth, withoutEnlargement: true })
+          .webp({ quality });
   }
 
-  // Static raster optimization -> WebP (downscale-only, auto-orient, EXIF stripped by default)
-  const { data: optimizedBuffer, info } = await sharpFn(rawBuffer)
-    .rotate()
-    .resize({ width: maxWidth, withoutEnlargement: true })
-    .webp({ quality })
-    .toBuffer({ resolveWithObject: true });
+  const { data: encodedBuffer, info } = await pipeline.toBuffer({ resolveWithObject: true });
 
   return {
-    buffer: optimizedBuffer,
-    filename: sanitizeFilename(desiredName, '.webp'),
-    mimeType: 'image/webp',
-    optimized: true,
+    buffer: encodedBuffer,
+    filename: sanitizeFilename(desiredName, targetMeta.ext),
+    mimeType: targetMeta.mime,
+    optimized: optimize,
+    metadataStripped: true,
     originalBytes: rawBuffer.length,
-    finalBytes: optimizedBuffer.length,
+    finalBytes: encodedBuffer.length,
     width: info.width,
-    height: info.height,
+    height: isAnimated ? Math.round(info.height / pages) : info.height,
   };
 }

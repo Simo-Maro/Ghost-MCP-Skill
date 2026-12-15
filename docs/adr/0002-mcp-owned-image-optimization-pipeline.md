@@ -4,6 +4,8 @@ status: accepted
 
 # Own deterministic image optimization inside the MCP upload tool
 
+> **Partially superseded by [ADR-0003](./0003-strip-metadata-on-every-upload-path-and-no-hosted-av.md):** SVG sanitization, animated GIF/WebP-to-WebP re-encoding, and metadata-stripping re-encode on `optimize: false` (with no raw upload fallback when `sharp` fails to load) now replace the untouched passthrough behaviors described below. Only ICO (`purpose: "icon"`) remains a raw passthrough.
+
 We embed `sharp` inside `ghost-cms-mcp`'s `upload_image` tool to convert static raster images to WebP (default `maxWidth: 1600`, `quality: 82`, auto-oriented with EXIF stripped) while passing through SVG, multi-frame animated GIF/WebP, and ICO untouched, rather than delegating image conversion to a shell script inside the `ghost-writing` skill.
 
 ## Considered Options

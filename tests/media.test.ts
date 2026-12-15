@@ -195,7 +195,50 @@ describe('upload_image media pipeline (real fixtures + real sharp)', () => {
     }
   });
 
-  it('passes through SVG, multi-frame animated GIF, and ICO (for purpose="icon") untouched', async () => {
+  it('sanitizes SVGs, rejects active SVG content, converts animated GIF to animated WebP, and passes ICO through honestly', async () => {
+    const metadataSvgPath = join(tempDir, 'with-meta.svg');
+    await writeFile(
+      metadataSvgPath,
+      '<!-- generator comment --><svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="100" height="100"><sodipodi:namedview id="nv1"/><metadata><rdf:RDF>secret author</rdf:RDF></metadata><circle inkscape:label="c" cx="50" cy="50" r="40" fill="blue"/><inkscape:perspective id="p1">meta</inkscape:perspective></svg>',
+      'utf8',
+    );
+    const scriptSvgPath = join(tempDir, 'xss-script.svg');
+    await writeFile(
+      scriptSvgPath,
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      'utf8',
+    );
+    const onloadSvgPath = join(tempDir, 'xss-onload.svg');
+    await writeFile(
+      onloadSvgPath,
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>',
+      'utf8',
+    );
+    const externalUseSvgPath = join(tempDir, 'xss-use.svg');
+    await writeFile(
+      externalUseSvgPath,
+      '<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/payload.svg#x"/></svg>',
+      'utf8',
+    );
+    const dualHrefSvgPath = join(tempDir, 'xss-dual-href.svg');
+    await writeFile(
+      dualHrefSvgPath,
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use href="#local" xlink:href="https://evil.example/payload.svg#x"/></svg>',
+      'utf8',
+    );
+    const commentSplitScriptSvgPath = join(tempDir, 'xss-comment-split.svg');
+    await writeFile(
+      commentSplitScriptSvgPath,
+      '<svg xmlns="http://www.w3.org/2000/svg"><scr<!--x-->ipt>alert(1)</scr<!--x-->ipt></svg>',
+      'utf8',
+    );
+    const commentSplitJsHrefSvgPath = join(tempDir, 'xss-comment-js.svg');
+    await writeFile(
+      commentSplitJsHrefSvgPath,
+      '<svg xmlns="http://www.w3.org/2000/svg"><a href="java<!--x-->script:alert(1)"><rect width="10" height="10"/></a></svg>',
+      'utf8',
+    );
+
     const uploads: Array<{ name: string; type: string; bytes: Buffer }> = [];
     const ctx = await connectTestMcp({}, async (req) => {
       const file = await extractUploadedFile(req.body);
@@ -211,30 +254,140 @@ describe('upload_image media pipeline (real fixtures + real sharp)', () => {
         arguments: { filePath: svgPath },
       });
       expect(svgRes.isError).toBeFalsy();
-      expect((svgRes.structuredContent as { optimized: boolean; passthroughReason: string }).optimized).toBe(false);
-      expect((svgRes.structuredContent as { passthroughReason: string }).passthroughReason).toBe('svg_passthrough');
+      const svgOut = svgRes.structuredContent as {
+        optimized: boolean;
+        metadataStripped: boolean;
+        passthroughReason: string;
+      };
+      expect(svgOut.optimized).toBe(false);
+      expect(svgOut.metadataStripped).toBe(true);
+      expect(svgOut.passthroughReason).toBe('svg_sanitized');
+
+      const metaSvgRes = await ctx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: metadataSvgPath },
+      });
+      expect(metaSvgRes.isError).toBeFalsy();
+      const cleanedSvg = uploads[uploads.length - 1]!.bytes.toString('utf8');
+      expect(cleanedSvg).not.toContain('<metadata>');
+      expect(cleanedSvg).not.toContain('secret author');
+      expect(cleanedSvg).not.toContain('generator comment');
+      expect(cleanedSvg).not.toContain('inkscape:');
+      expect(cleanedSvg).not.toContain('sodipodi:');
+      expect(cleanedSvg).toContain('<circle');
+
+      for (const badSvg of [
+        scriptSvgPath,
+        onloadSvgPath,
+        externalUseSvgPath,
+        dualHrefSvgPath,
+        commentSplitScriptSvgPath,
+        commentSplitJsHrefSvgPath,
+      ]) {
+        const badRes = await ctx.client.callTool({
+          name: 'upload_image',
+          arguments: { filePath: badSvg },
+        });
+        expect(badRes.isError).toBe(true);
+      }
 
       const gifRes = await ctx.client.callTool({
         name: 'upload_image',
         arguments: { filePath: animatedGifPath },
       });
       expect(gifRes.isError).toBeFalsy();
-      expect((gifRes.structuredContent as { optimized: boolean }).optimized).toBe(false);
-      expect((gifRes.structuredContent as { passthroughReason: string }).passthroughReason).toBe(
-        'animated_gif_passthrough',
-      );
+      const gifOut = gifRes.structuredContent as {
+        optimized: boolean;
+        metadataStripped: boolean;
+        mimeType: string;
+        passthroughReason?: string;
+      };
+      expect(gifOut.optimized).toBe(true);
+      expect(gifOut.metadataStripped).toBe(true);
+      expect(gifOut.mimeType).toBe('image/webp');
+      expect(gifOut.passthroughReason).toBeUndefined();
+      const uploadedGif = uploads[uploads.length - 1]!;
+      expect(uploadedGif.type).toBe('image/webp');
+      const gifMeta = await sharp(uploadedGif.bytes, { animated: true }).metadata();
+      expect(gifMeta.format).toBe('webp');
+      expect(gifMeta.pages).toBe(2);
 
       const icoOk = await ctx.client.callTool({
         name: 'upload_image',
         arguments: { filePath: icoPath, purpose: 'icon' },
       });
       expect(icoOk.isError).toBeFalsy();
+      const icoOut = icoOk.structuredContent as {
+        metadataStripped: boolean;
+        passthroughReason: string;
+      };
+      expect(icoOut.metadataStripped).toBe(false);
+      expect(icoOut.passthroughReason).toBe('ico_passthrough');
 
       const icoBadPurpose = await ctx.client.callTool({
         name: 'upload_image',
         arguments: { filePath: icoPath, purpose: 'image' },
       });
       expect(icoBadPurpose.isError).toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('strips EXIF when optimize=false while preserving original format, and rejects video/audio files with Embed guidance', async () => {
+    const fakeMp4Path = join(tempDir, 'clip.mp4');
+    await writeFile(
+      fakeMp4Path,
+      Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00]),
+    );
+    const fakeMp3Path = join(tempDir, 'recording.mp3');
+    await writeFile(fakeMp3Path, Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00', 'binary'));
+
+    let uploaded: { type: string; bytes: Buffer } | undefined;
+    const ctx = await connectTestMcp({}, async (req) => {
+      const file = await extractUploadedFile(req.body);
+      uploaded = { type: file.type, bytes: file.bytes };
+      return jsonResponse({
+        images: [{ url: `https://example.ghost.test/content/images/${file.name}`, ref: null }],
+      });
+    });
+
+    try {
+      const res = await ctx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: exifJpegPath, optimize: false },
+      });
+      expect(res.isError).toBeFalsy();
+      const out = res.structuredContent as {
+        mimeType: string;
+        optimized: boolean;
+        metadataStripped: boolean;
+        passthroughReason?: string;
+      };
+      expect(out.mimeType).toBe('image/jpeg');
+      expect(out.optimized).toBe(false);
+      expect(out.metadataStripped).toBe(true);
+      expect(out.passthroughReason).toBeUndefined();
+      expect(uploaded?.type).toBe('image/jpeg');
+      const meta = await sharp(uploaded!.bytes).metadata();
+      expect(meta.format).toBe('jpeg');
+      expect(meta.exif).toBeUndefined();
+
+      const mp4Res = await ctx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: fakeMp4Path },
+      });
+      expect(mp4Res.isError).toBe(true);
+      const mp4Text = (mp4Res.content as Array<{ text?: string }>)[0]?.text ?? '';
+      expect(mp4Text).toMatch(/YouTube/);
+
+      const mp3Res = await ctx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: fakeMp3Path },
+      });
+      expect(mp3Res.isError).toBe(true);
+      const mp3Text = (mp3Res.content as Array<{ text?: string }>)[0]?.text ?? '';
+      expect(mp3Text).toMatch(/SoundCloud/);
     } finally {
       await ctx.close();
     }
@@ -280,11 +433,15 @@ describe('upload_image media pipeline (real fixtures + real sharp)', () => {
     }
   });
 
-  it('boots without loading sharp and returns actionable guidance when lazy sharp import fails', async () => {
+  it('boots without loading sharp and refuses to upload unstripped rasters when lazy sharp import fails', async () => {
     let sharpLoadAttempts = 0;
+    let uploadRequests = 0;
     const ctx = await connectTestMcp(
       {},
-      () => jsonResponse({ images: [{ url: 'https://example.ghost.test/x.png', ref: null }] }),
+      () => {
+        uploadRequests += 1;
+        return jsonResponse({ images: [{ url: 'https://example.ghost.test/x.svg', ref: null }] });
+      },
       {
         loadSharp: async () => {
           sharpLoadAttempts += 1;
@@ -298,23 +455,36 @@ describe('upload_image media pipeline (real fixtures + real sharp)', () => {
       await ctx.client.listTools();
       expect(sharpLoadAttempts).toBe(0);
 
-      // SVG passthrough must not load sharp
+      // SVG sanitization must not load sharp
       const svgRes = await ctx.client.callTool({
         name: 'upload_image',
         arguments: { filePath: svgPath },
       });
       expect(svgRes.isError).toBeFalsy();
       expect(sharpLoadAttempts).toBe(0);
+      expect(uploadRequests).toBe(1);
 
-      // Raster with optimize=true triggers lazy sharp load and surfaces actionable error
-      const failRes = await ctx.client.callTool({
+      // Raster with optimize=true triggers lazy sharp load and uploads nothing
+      const failOptTrue = await ctx.client.callTool({
         name: 'upload_image',
         arguments: { filePath: largePngPath, optimize: true },
       });
       expect(sharpLoadAttempts).toBe(1);
-      expect(failRes.isError).toBe(true);
-      const text = (failRes.content as Array<{ text?: string }>)[0]?.text ?? '';
-      expect(text).toMatch(/optimize:\s*false/i);
+      expect(failOptTrue.isError).toBe(true);
+      const textTrue = (failOptTrue.content as Array<{ text?: string }>)[0]?.text ?? '';
+      expect(textTrue).toMatch(/nothing was uploaded/i);
+      expect(textTrue).not.toMatch(/optimize:\s*false/i);
+
+      // Raster with optimize=false also requires sharp for metadata stripping and uploads nothing
+      const failOptFalse = await ctx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: largePngPath, optimize: false },
+      });
+      expect(sharpLoadAttempts).toBe(2);
+      expect(failOptFalse.isError).toBe(true);
+      const textFalse = (failOptFalse.content as Array<{ text?: string }>)[0]?.text ?? '';
+      expect(textFalse).toMatch(/nothing was uploaded/i);
+      expect(uploadRequests).toBe(1);
     } finally {
       await ctx.close();
     }

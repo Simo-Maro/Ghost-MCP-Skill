@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../src/config.js';
+import { SERVER_INSTRUCTIONS } from '../src/server.js';
 import {
   connectTestMcp,
   jsonResponse,
@@ -102,9 +103,10 @@ describe('config validation & transport security', () => {
 });
 
 describe('MCP tool surface, deterministic ordering, and get_site_info', () => {
-  it('registers all 18 tools in deterministic order by default', async () => {
+  it('registers all 18 tools in deterministic order and exposes MCP instructions', async () => {
     const ctx = await connectTestMcp();
     try {
+      expect(ctx.client.getInstructions()).toBe(SERVER_INSTRUCTIONS);
       const { tools } = await ctx.client.listTools();
       expect(tools.map((t) => t.name)).toEqual(ALL_18_TOOLS);
       const deletePost = tools.find((t) => t.name === 'delete_post');
@@ -395,6 +397,139 @@ describe('Posts and Pages CRUD, slug lookup, custom_template, metadata-only upda
       });
       expect(badCanonical.isError).toBe(true);
       expect(ctx.requests.length).toBe(0);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('rejects Ghost-hosted video/audio in html and lexical, allows YouTube embeds, and exempts metadata-only updates', async () => {
+    const ctx = await connectTestMcp({}, (req) => {
+      const url = new URL(req.url);
+      if (req.method === 'GET' && url.pathname === '/ghost/api/admin/posts/legacy-video/') {
+        return jsonResponse({
+          posts: [
+            makeSamplePost({
+              id: 'legacy-video',
+              html: '<video src="/content/media/old.mp4"></video>',
+            }),
+          ],
+        });
+      }
+      if (req.method === 'PUT' && url.pathname === '/ghost/api/admin/posts/legacy-video/') {
+        return jsonResponse({
+          posts: [
+            makeSamplePost({
+              id: 'legacy-video',
+              meta_title: 'Updated Metadata',
+              html: '<video src="/content/media/old.mp4"></video>',
+            }),
+          ],
+        });
+      }
+      return jsonResponse({
+        posts: [
+          makeSamplePost({
+            html: '<figure class="kg-card kg-embed-card"><iframe src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"></iframe></figure>',
+          }),
+        ],
+      });
+    });
+
+    try {
+      const badPayloads: Array<Record<string, unknown>> = [
+        { title: 'Video Tag', html: '<p>Watch:</p><video src="https://example.com/demo"></video>' },
+        { title: 'Audio Card', html: '<div class="kg-card kg-audio-card">Track</div>' },
+        { title: 'Content Media URL', html: '<p><a href="https://example.ghost.test/content/media/2026/clip">clip</a></p>' },
+        { title: 'MP3 Src', html: '<p><iframe src="https://cdn.example.com/episode.mp3?v=1"></iframe></p>' },
+        { title: 'MP3 Href', html: '<p><a href="https://cdn.example.com/episode.mp3?v=1">Listen</a></p>' },
+        {
+          title: 'Lexical Video Node',
+          lexical: JSON.stringify({
+            root: {
+              type: 'root',
+              children: [{ type: 'video', src: 'https://example.ghost.test/content/media/v.mp4' }],
+            },
+          }),
+        },
+      ];
+
+      for (const args of badPayloads) {
+        const rejected = await ctx.client.callTool({ name: 'create_post', arguments: args });
+        expect(rejected.isError).toBe(true);
+        const msg = (rejected.content as Array<{ text?: string }>)[0]?.text ?? '';
+        expect(msg).toMatch(/YouTube/i);
+        expect(msg).toMatch(/SoundCloud/i);
+      }
+      expect(ctx.requests.length).toBe(0);
+
+      // YouTube embed figure is accepted
+      const youtubeRes = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'YouTube Embed Demo',
+          html: '<figure class="kg-card kg-embed-card"><iframe width="560" height="315" src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ" loading="lazy"></iframe></figure>',
+        },
+      });
+      expect(youtubeRes.isError).toBeFalsy();
+
+      // Metadata-only update succeeds even when existing Post body contains <video>
+      const metaUpdate = await ctx.client.callTool({
+        name: 'update_post',
+        arguments: {
+          id: 'legacy-video',
+          updated_at: '2026-11-21T10:00:00.000Z',
+          meta_title: 'Updated Metadata',
+        },
+      });
+      expect(metaUpdate.isError).toBeFalsy();
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('emits info-level EM_DASH_OVERUSE warning for body text em dashes while ignoring code blocks', async () => {
+    const ctx = await connectTestMcp({}, (req) => {
+      const sent = JSON.parse(String(req.body)) as { posts: Array<{ html?: string }> };
+      return jsonResponse({
+        posts: [makeSamplePost({ html: sent.posts[0]?.html ?? '' })],
+      });
+    });
+
+    try {
+      const threeDashes = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'Em Dash Heavy',
+          html: '<p>First thought — second thought — third thought — fourth thought.</p>',
+        },
+      });
+      expect(threeDashes.isError).toBeFalsy();
+      const warnHeavy = (threeDashes.structuredContent as { warnings: Array<{ code: string; severity: string }> }).warnings;
+      expect(warnHeavy).toContainEqual(
+        expect.objectContaining({ code: 'EM_DASH_OVERUSE', severity: 'info' }),
+      );
+
+      const zeroDashes = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'Clean Prose',
+          html: '<p>Direct sentences with commas, colons, and full stops.</p>',
+        },
+      });
+      expect(zeroDashes.isError).toBeFalsy();
+      const warnClean = (zeroDashes.structuredContent as { warnings: Array<{ code: string }> }).warnings;
+      expect(warnClean.map((w) => w.code)).not.toContain('EM_DASH_OVERUSE');
+
+      const codeOnlyDashes = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'Code Only Em Dashes',
+          html: '<p>Plain prose with no dashes.</p><pre><code>const sep = "— — — —";</code></pre><p>Inline <code>— — —</code> is also ignored.</p>',
+        },
+      });
+      expect(codeOnlyDashes.isError).toBeFalsy();
+      const warnCode = (codeOnlyDashes.structuredContent as { warnings: Array<{ code: string }> }).warnings;
+      expect(warnCode.map((w) => w.code)).not.toContain('EM_DASH_OVERUSE');
     } finally {
       await ctx.close();
     }

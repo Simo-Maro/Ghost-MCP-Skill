@@ -2,8 +2,8 @@
 
 A local-first, open-source toolkit for self-hosted **Ghost `6.x`** Sites combining:
 
-1. **`ghost-cms-mcp`**: A lean, strictly local (`npx`, stdio) MCP server targeting Ghost Admin API `v6.0` (`Accept-Version: v6.0`), focused exclusively on content operations — **Sites, Posts, Pages, Tags, Feature Images/media, and Site Readiness Audits** — with deterministic lazy-loaded `sharp` WebP optimization, `custom_template` support, safety lock-down flags, and structured SEO/AdSense guardrails.
-2. **`ghost-writing`**: A cross-agent Agent Skill compatible with **Antigravity, Claude Code, Codex, and OpenCode** that guides AI agents through live primary-source research, Editorial Profile discovery (with graceful fallback & optional user-approved onboarding), Ghost HTML authoring, image hygiene, and Draft-first Google AdSense-compliant publishing.
+1. **`ghost-cms-mcp`**: A lean, strictly local (`npx`, stdio) MCP server targeting Ghost Admin API `v6.0` (`Accept-Version: v6.0`), focused exclusively on content operations — **Sites, Posts, Pages, Tags, Feature Images & inline images, and Site Readiness Audits** — with deterministic lazy-loaded `sharp` WebP optimization, guaranteed metadata stripping across every non-ICO upload path, SVG active-content sanitization, hard rejection of Ghost-hosted video/audio, `custom_template` support, safety lock-down flags, MCP client `instructions` pointing to `ghost-writing`, and structured SEO/AdSense/prose guardrails (including `EM_DASH_OVERUSE`).
+2. **`ghost-writing`**: A cross-agent Agent Skill compatible with **Antigravity, Claude Code, Codex, and OpenCode** that enforces a mandatory Site **Editorial Profile** (via a guided design-tree interview when missing), live primary-source research, human-sounding anti-AI-slop writing & transcreation guidelines, strict commercial-safe image copyright verification, external YouTube/SoundCloud Embeds, and Draft-first Google AdSense-compliant publishing.
 
 ## Requirements
 
@@ -87,14 +87,16 @@ Install the cross-agent `ghost-writing` skill across Antigravity, Claude Code, C
 npx skills add Simo-Maro/Ghost-MCP-Skill --skill ghost-writing
 ```
 
-### Optional: Site Editorial Profile
+### Required: Site Editorial Profile
 
-`ghost-writing` stays 100% generic and resolves your Site's **Editorial Profile** automatically in order:
+`ghost-writing` stays 100% generic and requires a Site **Editorial Profile** before drafting or running any write tool. It resolves the profile in order:
 
-1. `./ghost-profile.md` (workspace-local, gitignored)
-2. `~/.config/ghost-mcp/profiles/<site-hostname>.md` (user-global keyed by the connected Site's hostname)
+1. `./ghost-profile.md` (this current folder, gitignored; takes precedence when both exist)
+2. `~/.config/ghost-mcp/profiles/<site-hostname>.md` (global, keyed by the connected Site's hostname)
 
-If neither file exists, `ghost-writing` degrades gracefully using live `get_site_info`, existing Tags, recent Posts, and your prompt — and offers a brief interview + Site review to create a tailored Editorial Profile with your approval.
+If neither file exists, `ghost-writing` pauses drafting and writes (read-only Site inspection remains allowed), runs a guided design-tree interview to align on your Site's niche, audience, language register, voice rules, em-dash policy, taxonomy, and Embed hosts, and then asks whether to save the profile **global** or in **this current folder**. Non-interactive/automated runs stop without writing and report that a profile is required.
+
+`ghost-cms-mcp` also sends a concise MCP `instructions` hint during connection initialization advising clients to use the `ghost-writing` skill if installed (or suggest installing it).
 
 ## Safety Flags & Environment Variables
 
@@ -110,14 +112,14 @@ If neither file exists, `ghost-writing` degrades gracefully using live `get_site
 | Category | Tools | Highlights |
 | --- | --- | --- |
 | **Site & Readiness Audit (2)** | `get_site_info`, `audit_site_readiness` | Site orientation + compact SEO/AdSense Readiness Audit with toggleable (`checkLiveEndpoints`) short-timeout HTTP probes. |
-| **Posts (5)** | `list_posts`, `get_post`, `create_post`, `update_post`, `delete_post` | Explicit pagination (never `limit=all`), `id` or `slug` lookup, `html`/`lexical`/`both`/`metadata_only` formats, safe metadata-only updates without `?source=html`, `updated_at` optimistic locking, `custom_template`, and non-blocking `warnings[]`. |
-| **Pages (5)** | `list_pages`, `get_page`, `create_page`, `update_page`, `delete_page` | Symmetric Page CRUD plus `show_title_and_feature_image` and `custom_template`. |
+| **Posts (5)** | `list_posts`, `get_post`, `create_post`, `update_post`, `delete_post` | Explicit pagination (never `limit=all`), `id` or `slug` lookup, `html`/`lexical`/`both`/`metadata_only` formats, safe metadata-only updates without `?source=html`, `updated_at` optimistic locking, `custom_template`, rejection of Ghost-hosted video/audio, and non-blocking `warnings[]` (including `EM_DASH_OVERUSE`). |
+| **Pages (5)** | `list_pages`, `get_page`, `create_page`, `update_page`, `delete_page` | Symmetric Page CRUD plus `show_title_and_feature_image`, `custom_template`, and the same video/audio and prose/SEO guardrails. |
 | **Tags (5)** | `list_tags`, `get_tag`, `create_tag`, `update_tag`, `delete_tag` | Public & `#internal` Tags, optional `includePostCount`, full Tag SEO/social/code-injection fields. |
-| **Media (1)** | `upload_image` | Lazy-loaded `sharp` WebP conversion (`maxWidth: 1600`, `quality: 82`, EXIF stripped), auto `.avif` → `.webp` rescue, untouched passthrough for SVG, multi-frame animated GIF/WebP, and ICO (`purpose: "icon"`), plus `optimize: false` escape hatch. |
+| **Media (1)** | `upload_image` | Lazy-loaded `sharp` WebP conversion for static and animated rasters (`maxWidth: 1600`, `quality: 82`), auto `.avif` → `.webp` rescue, guaranteed metadata stripping (EXIF/XMP/IPTC/ICC/C2PA) on both `optimize: true` and `optimize: false` (reporting `metadataStripped`), SVG active-content rejection & metadata stripping, ICO passthrough (`purpose: "icon"`), and rejection of video/audio files with YouTube/SoundCloud Embed guidance. |
 
 ### Out of Scope by Design
 
-Members, Newsletters, Invites, Tiers, Users, Offers, Roles, Webhooks, site-wide Settings writes, and Theme management are intentionally excluded.
+Members, Newsletters, Invites, Tiers, Users, Offers, Roles, Webhooks, site-wide Settings writes, Ghost-hosted video/audio uploads, and Theme management are intentionally excluded.
 
 ## Google AdSense Readiness Guide
 
