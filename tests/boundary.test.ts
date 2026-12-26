@@ -159,6 +159,8 @@ describe('Boundary smoke checks: stdio CLI, skill validator, and tarball hygiene
       expect(allowed, `Unexpected file in npm tarball: ${p}`).toBe(true);
     }
     expect(filePaths).toContain('dist/cli.js');
+    expect(filePaths).not.toContain('dist/cli.js.map');
+    expect(filePaths.some((p) => p.endsWith('.map'))).toBe(false);
     expect(filePaths).toContain('README.md');
     expect(filePaths).toContain('LICENSE');
   });

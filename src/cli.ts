@@ -10,8 +10,17 @@ async function main(): Promise<void> {
       ? 'draft-only'
       : 'full';
 
+  const safeUrl = (() => {
+    try {
+      const parsed = new URL(config.ghostUrl);
+      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return '<redacted>';
+    }
+  })();
+
   process.stderr.write(
-    `[${SERVER_NAME} v${SERVER_VERSION}] Connected to ${config.ghostUrl} (mode: ${modeLabel})\n`,
+    `[${SERVER_NAME} v${SERVER_VERSION}] Connected to ${safeUrl} (mode: ${modeLabel})\n`,
   );
 
   await serveStdio(() => createServer(config));

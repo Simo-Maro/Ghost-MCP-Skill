@@ -7,7 +7,7 @@ A local-first, open-source toolkit for self-hosted **Ghost `6.x`** Sites combini
 
 ## Requirements
 
-- **Node.js `>= 20`**
+- **Node.js `>= 20.9`** (development tests require Node `>= 20.19` or `>= 22.12`)
 - A self-hosted **Ghost `6.x`** Site (tested against Ghost `6.77.0-alpine`)
 - A Ghost **Custom Integration Admin API Key** (`Settings → Integrations → Add custom integration`, format `<24-hex-id>:<64-hex-secret>` — never the Content API Key)
 

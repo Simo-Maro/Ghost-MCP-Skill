@@ -147,6 +147,7 @@ export function toTagDetail(tag: GhostTag) {
     accent_color: tag.accent_color ?? null,
     url: tag.url,
     ...(tag.count ? { post_count: tag.count.posts } : {}),
+    ...(tag.updated_at ? { updated_at: tag.updated_at } : {}),
   };
 }
 

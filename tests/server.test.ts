@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../src/config.js';
+import { GhostApiError, GhostClient } from '../src/ghost/client.js';
 import { SERVER_INSTRUCTIONS } from '../src/server.js';
 import {
   connectTestMcp,
@@ -99,6 +100,62 @@ describe('config validation & transport security', () => {
     const msg = (caught as Error).message;
     expect(msg).toMatch(/GHOST_ADMIN_API_KEY/i);
     expect(msg).not.toContain('super-secret-value-12345');
+  });
+
+  it('rejects GHOST_URL with embedded credentials, query params, or hash fragments without leaking credentials', () => {
+    let credErr = '';
+    try {
+      parseConfig({
+        env: { GHOST_URL: 'https://admin:top-secret-pw@example.com', GHOST_ADMIN_API_KEY: TEST_API_KEY },
+        argv: [],
+      });
+    } catch (err) {
+      credErr = (err as Error).message;
+    }
+    expect(credErr).toMatch(/credentials/i);
+    expect(credErr).not.toContain('top-secret-pw');
+
+    expect(() =>
+      parseConfig({
+        env: { GHOST_URL: 'https://example.com/?token=abc', GHOST_ADMIN_API_KEY: TEST_API_KEY },
+        argv: [],
+      }),
+    ).toThrow(/query|hash/i);
+
+    expect(() =>
+      parseConfig({
+        env: { GHOST_URL: 'https://example.com/#section', GHOST_ADMIN_API_KEY: TEST_API_KEY },
+        argv: [],
+      }),
+    ).toThrow(/query|hash/i);
+
+    expect(
+      parseConfig({
+        env: { GHOST_URL: 'https://example.com/blog/', GHOST_ADMIN_API_KEY: TEST_API_KEY },
+        argv: [],
+      }).ghostUrl,
+    ).toBe('https://example.com/blog');
+  });
+
+  it('aborts hanging Ghost Admin API requests when timeoutMs elapses', async () => {
+    const hangingFetch: typeof fetch = (_input, init) =>
+      new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          reject(err);
+        });
+      });
+
+    const client = new GhostClient({
+      ghostUrl: 'https://example.ghost.test',
+      adminApiKey: TEST_API_KEY,
+      fetch: hangingFetch,
+      timeoutMs: 80,
+    });
+
+    await expect(client.getSiteInfo()).rejects.toThrow(GhostApiError);
+    await expect(client.getSiteInfo()).rejects.toThrow(/timed out/i);
   });
 });
 
@@ -905,6 +962,300 @@ describe('audit_site_readiness robots.txt specificity and AbortSignal timeout', 
       expect(sitemapProbe?.note).toMatch(/AbortSignal|timeout|timed out/i);
     } finally {
       await ctx.close();
+    }
+  });
+
+  it('hardens A/V guard against entity/data/srcset bypasses without false positives, fixes data-alt & code TODOs, and validates meta_title & codeinjection', async () => {
+    const ctx = await connectTestMcp({}, (req) => {
+      const sent = JSON.parse(String(req.body)) as { posts: Array<Record<string, unknown>> };
+      return jsonResponse({
+        posts: [makeSamplePost(sent.posts[0])],
+      });
+    });
+
+    try {
+      const avBypasses: Array<Record<string, unknown>> = [
+        { title: 'Entity Bypass', html: '<p><a href="https://cdn.example.com/clip&#46;mp4">Clip</a></p>' },
+        { title: 'Data Video', html: '<iframe src="data:video/mp4;base64,AAAA"></iframe>' },
+        { title: 'Srcset Bypass', html: '<img src="/ok.webp" alt="ok" srcset="/a.webp 1x,/clip.mp4 2x">' },
+        { title: 'Source Audio', html: '<source type="audio/mpeg" src="https://cdn.example.com/stream">' },
+        {
+          title: 'Lexical Data Audio',
+          lexical: JSON.stringify({
+            root: { children: [{ type: 'custom', src: 'data:audio/mpeg;base64,AAAA' }] },
+          }),
+        },
+        {
+          title: 'Codeinjection Video',
+          codeinjection_head: '<video src="https://cdn.example.com/demo.mp4"></video>',
+        },
+        {
+          title: 'Oversized Codeinjection',
+          codeinjection_foot: 'a'.repeat(65536),
+        },
+      ];
+
+      for (const args of avBypasses) {
+        const res = await ctx.client.callTool({ name: 'create_post', arguments: args });
+        expect(res.isError, `Expected rejection for "${String(args.title)}"`).toBe(true);
+      }
+      expect(ctx.requests).toHaveLength(0);
+
+      // Escaped code / prose mentioning /content/media/, kg-video-card, and TODO inside <code> must succeed cleanly
+      const safePost = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'Ghost Media Guide',
+          meta_title: null,
+          meta_description: 'Too short.',
+          html: '<p>Avoid kg-video-card and /content/media/ paths.</p><pre><code>&lt;video src="demo.mp4"&gt;&lt;/video&gt;\n// TODO: replace example</code></pre><img src="/pic.webp" data-alt="not a real alt">',
+          codeinjection_head: '<script type="application/ld+json">{bad json</script>',
+          codeinjection_foot: '<script>console.log("hi")</script>',
+        },
+      });
+      expect(safePost.isError).toBeFalsy();
+      const warnings = (safePost.structuredContent as { warnings: Array<{ code: string }> }).warnings;
+      const codes = warnings.map((w) => w.code);
+      expect(codes).toContain('INLINE_IMAGE_MISSING_ALT');
+      expect(codes).toContain('MISSING_META_TITLE');
+      expect(codes).toContain('META_DESCRIPTION_TOO_SHORT');
+      expect(codes).toContain('INVALID_JSON_LD');
+      expect(codes).toContain('CODE_INJECTION_SCRIPT_DETECTED');
+      expect(codes).not.toContain('PLACEHOLDER_TEXT_DETECTED');
+
+      // Valid JSON-LD does not trigger script or invalid JSON-LD warnings
+      const validJsonLd = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'Valid JSON-LD',
+          meta_title: 'A'.repeat(65),
+          meta_description: 'B'.repeat(170),
+          html: '<p>Clean body.</p>',
+          codeinjection_head: '<script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage"}</script>',
+        },
+      });
+      expect(validJsonLd.isError).toBeFalsy();
+      const validCodes = (validJsonLd.structuredContent as { warnings: Array<{ code: string }> }).warnings.map(
+        (w) => w.code,
+      );
+      expect(validCodes).toContain('META_TITLE_TOO_LONG');
+      expect(validCodes).toContain('META_DESCRIPTION_TOO_LONG');
+      expect(validCodes).not.toContain('CODE_INJECTION_SCRIPT_DETECTED');
+      expect(validCodes).not.toContain('INVALID_JSON_LD');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('supports optional updated_at optimistic locking on update_tag', async () => {
+    const tagPayload = {
+      id: 'tag-1',
+      name: 'Guides',
+      slug: 'guides',
+      description: null,
+      feature_image: null,
+      visibility: 'public',
+      og_image: null,
+      og_title: null,
+      og_description: null,
+      twitter_image: null,
+      twitter_title: null,
+      twitter_description: null,
+      meta_title: null,
+      meta_description: null,
+      codeinjection_head: null,
+      codeinjection_foot: null,
+      canonical_url: null,
+      accent_color: null,
+      updated_at: '2026-11-21T10:00:00.000Z',
+    };
+
+    const ctx = await connectTestMcp({}, (req) => {
+      const url = new URL(req.url);
+      if (req.method === 'GET' && url.pathname === '/ghost/api/admin/tags/tag-1/') {
+        return jsonResponse({ tags: [tagPayload] });
+      }
+      if (req.method === 'PUT' && url.pathname === '/ghost/api/admin/tags/tag-1/') {
+        return jsonResponse({ tags: [{ ...tagPayload, name: 'Updated Guides' }] });
+      }
+      return jsonResponse({ errors: [{ message: 'Not found' }] }, 404);
+    });
+
+    try {
+      const stale = await ctx.client.callTool({
+        name: 'update_tag',
+        arguments: { id: 'tag-1', updated_at: '2020-01-01T00:00:00.000Z', name: 'Stale' },
+      });
+      expect(stale.isError).toBe(true);
+      expect(ctx.requests.some((r) => r.method === 'PUT')).toBe(false);
+
+      const ok = await ctx.client.callTool({
+        name: 'update_tag',
+        arguments: { id: 'tag-1', updated_at: '2026-11-21T10:00:00.000Z', name: 'Updated Guides' },
+      });
+      expect(ok.isError).toBeFalsy();
+      expect((ok.structuredContent as { tag: { updated_at?: string } }).tag.updated_at).toBe(
+        '2026-11-21T10:00:00.000Z',
+      );
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('audits SITE_NOT_HTTPS when checkLiveEndpoints=false, recognizes French/Arabic pages, requires all 3 AdSense links, parses robots wildcards, blocks SSRF redirects, and warns on truncation', async () => {
+    const blockedOriginsHit: string[] = [];
+
+    // 1. HTTP site with checkLiveEndpoints=false + French pages with only 1 opt-out link + truncated pagination
+    const frCtx = await connectTestMcp({}, (req) => {
+      const url = new URL(req.url);
+      if (url.pathname === '/ghost/api/admin/site/') {
+        return jsonResponse({
+          site: {
+            title: 'Site FR',
+            description: null,
+            url: 'http://example.fr/',
+            logo: null,
+            icon: null,
+            version: '6.77.0',
+          },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/posts/') {
+        const page = Number(url.searchParams.get('page') ?? '1');
+        return jsonResponse({
+          posts: [makeSamplePost({ id: `p-${page}`, slug: `post-${page}`, status: 'published', meta_title: null })],
+          meta: { pagination: { page, limit: 100, pages: 55, total: 5500, next: page < 55 ? page + 1 : null, prev: null } },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/pages/') {
+        return jsonResponse({
+          pages: [
+            makeSamplePost({
+              id: 'pg-fr-priv',
+              title: 'Politique de confidentialité',
+              slug: 'confidentialite',
+              status: 'published',
+              html: '<p>Nous utilisons des cookies de tiers (Google). <a href="https://www.aboutads.info/choices/">Opt-out</a></p>',
+            }),
+            makeSamplePost({ id: 'pg-fr-about', title: 'À propos', slug: 'a-propos', status: 'published' }),
+            makeSamplePost({ id: 'pg-fr-contact', title: 'Nous contacter', slug: 'nous-joindre', status: 'published' }),
+          ],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 3, next: null, prev: null } },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/tags/') {
+        return jsonResponse({
+          tags: [],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 0, next: null, prev: null } },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      const res = await frCtx.client.callTool({
+        name: 'audit_site_readiness',
+        arguments: { checkLiveEndpoints: false },
+      });
+      expect(res.isError).toBeFalsy();
+      const report = res.structuredContent as { findings: Array<{ code: string }> };
+      const codes = report.findings.map((f) => f.code);
+      expect(codes).toContain('SITE_NOT_HTTPS');
+      expect(codes).toContain('AUDIT_DATA_TRUNCATED');
+      expect(codes).toContain('PUBLISHED_MISSING_META_TITLE');
+      // French pages recognized (no missing page warnings), but only 1 of 3 opt-out links -> INCOMPLETE_PRIVACY_POLICY
+      expect(codes).not.toContain('MISSING_PRIVACY_POLICY');
+      expect(codes).not.toContain('MISSING_ABOUT_PAGE');
+      expect(codes).not.toContain('MISSING_CONTACT_PAGE');
+      expect(codes).toContain('INCOMPLETE_PRIVACY_POLICY');
+    } finally {
+      await frCtx.close();
+    }
+
+    // 2. Arabic pages with all 3 links + Disallow: /* wildcard + SSRF redirect on /sitemap.xml
+    const arCtx = await connectTestMcp({}, (req) => {
+      const url = new URL(req.url);
+      if (url.hostname === '169.254.169.254') {
+        blockedOriginsHit.push(url.origin);
+        return new Response('secret metadata', { status: 200 });
+      }
+      if (url.pathname === '/ghost/api/admin/site/') {
+        return jsonResponse({
+          site: {
+            title: 'موقع تقني',
+            description: null,
+            url: 'https://example.ghost.test/',
+            logo: null,
+            icon: null,
+            version: '6.77.0',
+          },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/posts/') {
+        return jsonResponse({
+          posts: [],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 0, next: null, prev: null } },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/pages/') {
+        return jsonResponse({
+          pages: [
+            makeSamplePost({
+              id: 'pg-ar-priv',
+              title: 'سياسة الخصوصية',
+              slug: 'privacy-ar',
+              status: 'published',
+              html: '<p>نستخدم ملفات تعريف الارتباط من جوجل والطرف الثالث. <a href="https://www.google.com/settings/ads">إعدادات</a> <a href="https://www.aboutads.info/choices/">إلغاء</a> <a href="https://www.google.com/policies/privacy/partners/">الشركاء</a></p>',
+            }),
+            makeSamplePost({ id: 'pg-ar-about', title: 'من نحن', slug: 'man-nahnu', status: 'published' }),
+            makeSamplePost({ id: 'pg-ar-contact', title: 'اتصل بنا', slug: 'ittasil', status: 'published' }),
+          ],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 3, next: null, prev: null } },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/tags/') {
+        return jsonResponse({
+          tags: [],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 0, next: null, prev: null } },
+        });
+      }
+      if (url.pathname === '/robots.txt') {
+        return new Response('User-agent: *\nAllow: /\nDisallow: /*\n', { status: 200 });
+      }
+      if (url.pathname === '/sitemap.xml') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        });
+      }
+      if (url.pathname === '/ads.txt') {
+        return new Response('google.com, pub-000, DIRECT', { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      const res = await arCtx.client.callTool({
+        name: 'audit_site_readiness',
+        arguments: { checkLiveEndpoints: true },
+      });
+      expect(res.isError).toBeFalsy();
+      const report = res.structuredContent as {
+        findings: Array<{ code: string }>;
+        liveEndpointProbes: { results: Array<{ endpoint: string; ok: boolean; note: string }> };
+      };
+      const codes = report.findings.map((f) => f.code);
+      expect(codes).not.toContain('MISSING_PRIVACY_POLICY');
+      expect(codes).not.toContain('INCOMPLETE_PRIVACY_POLICY');
+      expect(codes).not.toContain('MISSING_ABOUT_PAGE');
+      expect(codes).not.toContain('MISSING_CONTACT_PAGE');
+      expect(codes).toContain('ROBOTS_BLOCKS_GOOGLE');
+      expect(codes).toContain('SITEMAP_UNAVAILABLE');
+      expect(blockedOriginsHit).toHaveLength(0);
+      const sitemapProbe = report.liveEndpointProbes.results.find((p) => p.endpoint === '/sitemap.xml');
+      expect(sitemapProbe?.note).toMatch(/Blocked cross-origin or unsafe redirect/i);
+    } finally {
+      await arCtx.close();
     }
   });
 });

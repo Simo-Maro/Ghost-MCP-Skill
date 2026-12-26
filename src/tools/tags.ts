@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { ServerConfig } from '../config.js';
 import type { GhostClient } from '../ghost/client.js';
-import { ValidationError } from '../guardrails/warnings.js';
+import { assertCodeInjectionInvariants, ValidationError } from '../guardrails/warnings.js';
 import { errorResult, okResult, pickDefined, toTagDetail } from './helpers.js';
 import { paginationSchema, tagDetailSchema } from './schemas.js';
 
@@ -140,6 +140,7 @@ export function registerTagTools(
     },
     async (args) => {
       try {
+        assertCodeInjectionInvariants(args.codeinjection_head, args.codeinjection_foot);
         const payload = pickDefined(args);
         const created = await client.createTag(payload);
         return okResult({ tag: toTagDetail(created) });
@@ -153,9 +154,15 @@ export function registerTagTools(
     'update_tag',
     {
       title: 'Update Tag',
-      description: 'Update an existing Tag by id.',
+      description:
+        'Update an existing Tag by id. Pass updated_at from get_tag for optimistic-locking conflict detection.',
       inputSchema: z.object({
         id: z.string().min(1).describe('Tag ID to update.'),
+        updated_at: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional updated_at timestamp from get_tag for optimistic-locking verification.'),
         name: z.string().min(1).optional(),
         ...tagWriteFieldsShape,
       }),
@@ -171,6 +178,23 @@ export function registerTagTools(
     },
     async (args) => {
       try {
+        assertCodeInjectionInvariants(args.codeinjection_head, args.codeinjection_foot);
+        if (args.updated_at !== undefined) {
+          const existing = await client.getTag({ id: args.id });
+          if (existing.updated_at) {
+            const existingTime = Date.parse(existing.updated_at);
+            const providedTime = Date.parse(args.updated_at);
+            if (
+              Number.isNaN(providedTime) ||
+              (!Number.isNaN(existingTime) && existingTime !== providedTime) ||
+              (Number.isNaN(existingTime) && existing.updated_at !== args.updated_at)
+            ) {
+              throw new ValidationError(
+                `Optimistic lock conflict on Tag "${args.id}": provided updated_at ("${args.updated_at}") does not match current Ghost updated_at ("${existing.updated_at}"). Re-fetch with get_tag before retrying.`,
+              );
+            }
+          }
+        }
         const { id, ...rest } = args;
         const payload = pickDefined(rest);
         const updated = await client.updateTag(id, payload);

@@ -58,13 +58,25 @@ export function parseConfig(options: ParseConfigOptions = {}): ServerConfig {
     parsedUrl = new URL(rawUrl);
   } catch {
     throw new ConfigError(
-      `Invalid GHOST_URL "${rawUrl}". Provide a valid URL such as https://your-site.example or http://localhost:2368.`,
+      'Invalid GHOST_URL. Provide a valid URL such as https://your-site.example or http://localhost:2368.',
     );
   }
 
   if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
     throw new ConfigError(
       `Unsupported GHOST_URL protocol "${parsedUrl.protocol}". Use https:// (or http://localhost / http://127.0.0.1 for local development).`,
+    );
+  }
+
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new ConfigError(
+      'GHOST_URL must not contain embedded username or password credentials. Use GHOST_ADMIN_API_KEY for authentication.',
+    );
+  }
+
+  if (parsedUrl.search || parsedUrl.hash) {
+    throw new ConfigError(
+      'GHOST_URL must not contain query parameters or a URL hash fragment. Provide only the Site origin and optional base path (e.g. https://your-site.example).',
     );
   }
 
@@ -77,7 +89,8 @@ export function parseConfig(options: ParseConfigOptions = {}): ServerConfig {
     }
   }
 
-  const normalizedUrl = parsedUrl.toString().replace(/\/+$/, '');
+  const cleanPath = parsedUrl.pathname.replace(/\/+$/, '');
+  const normalizedUrl = `${parsedUrl.origin}${cleanPath}`;
 
   const rawKey = env.GHOST_ADMIN_API_KEY?.trim();
   if (!rawKey) {

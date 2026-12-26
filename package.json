@@ -1,6 +1,6 @@
 {
   "name": "ghost-cms-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local-only MCP server for self-hosted Ghost 6.x Sites with deterministic image optimization, SEO/AdSense guardrails, and the cross-agent ghost-writing skill.",
   "license": "MIT",
   "type": "module",
@@ -13,7 +13,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.9.0"
   },
   "repository": {
     "type": "git",

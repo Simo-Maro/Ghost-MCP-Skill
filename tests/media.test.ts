@@ -489,4 +489,107 @@ describe('upload_image media pipeline (real fixtures + real sharp)', () => {
       await ctx.close();
     }
   });
+
+  it('blocks SVG parser/XSS bypasses, strips title/desc/data-*, allows internal #id refs, and caps animated frames/pixels', async () => {
+    const richMetaSvgPath = join(tempDir, 'rich-meta.svg');
+    await writeFile(
+      richMetaSvgPath,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><linearGradient id="g1"><stop offset="0%" stop-color="red"/></linearGradient><circle id="dot" cx="10" cy="10" r="5"/></defs><title>AI generated secret prompt</title><desc>Author: Secret</desc><g data-prompt="hidden" data-model="secret"><use href="#dot"/><rect width="20" height="20" fill="url(#g1)"/></g></svg>',
+      'utf8',
+    );
+
+    const maliciousSvgs: Array<[string, string]> = [
+      ['entity-js.svg', '<svg xmlns="http://www.w3.org/2000/svg"><use href="&#106;avascript:alert(1)"/></svg>'],
+      ['tab-js.svg', '<svg xmlns="http://www.w3.org/2000/svg"><use href="java\tscript:alert(1)"/></svg>'],
+      ['newline-js.svg', '<svg xmlns="http://www.w3.org/2000/svg"><use href="java\nscript:alert(1)"/></svg>'],
+      ['ns-script.svg', '<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>'],
+      ['smil-set.svg', '<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="href" to="&#106;avascript:alert(1)"/></svg>'],
+      ['style-import.svg', '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/track.css)</style><rect width="10" height="10"/></svg>'],
+      ['data-svg-use.svg', '<svg xmlns="http://www.w3.org/2000/svg"><use href="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="/></svg>'],
+      ['relative-use.svg', '<svg xmlns="http://www.w3.org/2000/svg"><use href="/other.svg#x"/></svg>'],
+      ['embedded-jpeg-exif.svg', '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/jpeg;base64,/9j/4AAQSkZJRg=="/></svg>'],
+      ['doctype-entity.svg', '<!DOCTYPE svg [<!ENTITY xxe "secret">]><svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>'],
+      ['external-css-url.svg', '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill: url(https://evil.example/a.svg#x)" width="10" height="10"/></svg>'],
+    ];
+
+    const badPaths: string[] = [];
+    for (const [name, content] of maliciousSvgs) {
+      const p = join(tempDir, name);
+      await writeFile(p, content, 'utf8');
+      badPaths.push(p);
+    }
+
+    const uploadedSvgs: string[] = [];
+    const ctx = await connectTestMcp({}, async (req) => {
+      const file = await extractUploadedFile(req.body);
+      uploadedSvgs.push(file.bytes.toString('utf8'));
+      return jsonResponse({
+        images: [{ url: `https://example.ghost.test/content/images/${file.name}`, ref: null }],
+      });
+    });
+
+    try {
+      const okRes = await ctx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: richMetaSvgPath },
+      });
+      expect(okRes.isError).toBeFalsy();
+      const cleaned = uploadedSvgs[0] ?? '';
+      expect(cleaned).not.toContain('AI generated secret prompt');
+      expect(cleaned).not.toContain('Author: Secret');
+      expect(cleaned).not.toContain('<title');
+      expect(cleaned).not.toContain('<desc');
+      expect(cleaned).not.toContain('data-prompt');
+      expect(cleaned).not.toContain('data-model');
+      expect(cleaned).toContain('href="#dot"');
+      expect(cleaned).toContain('fill="url(#g1)"');
+
+      for (const badPath of badPaths) {
+        const res = await ctx.client.callTool({
+          name: 'upload_image',
+          arguments: { filePath: badPath },
+        });
+        expect(res.isError, `Expected SVG to be rejected: ${badPath}`).toBe(true);
+      }
+      expect(uploadedSvgs).toHaveLength(1);
+    } finally {
+      await ctx.close();
+    }
+
+    // Animated frame-count and decoded-pixel DoS caps
+    let mockMeta: { pages?: number; width?: number; height?: number; pageHeight?: number } = {
+      pages: 350,
+      width: 64,
+      height: 64,
+    };
+    const fakeSharp = (() => ({
+      metadata: async () => mockMeta,
+    })) as unknown as typeof sharp;
+
+    const dosCtx = await connectTestMcp({}, undefined, {
+      loadSharp: async () => ({ default: fakeSharp }),
+    });
+
+    try {
+      const tooManyFrames = await dosCtx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: animatedGifPath },
+      });
+      expect(tooManyFrames.isError).toBe(true);
+      const frameMsg = (tooManyFrames.content as Array<{ text?: string }>)[0]?.text ?? '';
+      expect(frameMsg).toMatch(/350 frames/i);
+
+      mockMeta = { pages: 10, width: 4000, height: 4000, pageHeight: 4000 };
+      const tooManyPixels = await dosCtx.client.callTool({
+        name: 'upload_image',
+        arguments: { filePath: animatedGifPath },
+      });
+      expect(tooManyPixels.isError).toBe(true);
+      const pixelMsg = (tooManyPixels.content as Array<{ text?: string }>)[0]?.text ?? '';
+      expect(pixelMsg).toMatch(/decoded pixel limit/i);
+      expect(dosCtx.requests).toHaveLength(0);
+    } finally {
+      await dosCtx.close();
+    }
+  });
 });

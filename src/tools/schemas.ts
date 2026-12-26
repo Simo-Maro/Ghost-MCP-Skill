@@ -166,4 +166,5 @@ export const tagDetailSchema = z.object({
   accent_color: z.string().nullable(),
   url: z.string().optional(),
   post_count: z.number().optional(),
+  updated_at: z.string().optional(),
 });

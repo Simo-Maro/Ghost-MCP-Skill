@@ -160,9 +160,12 @@ export function registerPostTools(
           title: created.title,
           slug: created.slug,
           html: args.html ?? created.html,
+          meta_title: created.meta_title,
           meta_description: created.meta_description,
           feature_image: created.feature_image,
           feature_image_alt: created.feature_image_alt,
+          codeinjection_head: created.codeinjection_head,
+          codeinjection_foot: created.codeinjection_foot,
         });
 
         return okResult({
@@ -243,9 +246,12 @@ export function registerPostTools(
           title: updated.title,
           slug: updated.slug,
           html: args.html ?? updated.html,
+          meta_title: updated.meta_title,
           meta_description: updated.meta_description,
           feature_image: updated.feature_image,
           feature_image_alt: updated.feature_image_alt,
+          codeinjection_head: updated.codeinjection_head,
+          codeinjection_foot: updated.codeinjection_foot,
         });
 
         return okResult({

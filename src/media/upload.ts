@@ -9,6 +9,8 @@ import {
 import { sanitizeSvgBuffer } from './svg.js';
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_ANIMATED_PAGES = 300;
+export const MAX_DECODED_PIXELS = 64_000_000; // 64 megapixels total across all decoded frames
 export const DEFAULT_MAX_WIDTH = 1600;
 export const DEFAULT_WEBP_QUALITY = 82;
 
@@ -377,11 +379,30 @@ async function encodeRasterWithSharp(
   },
 ): Promise<PreparedImage> {
   const { rawBuffer, detected, desiredName, optimize, maxWidth, quality } = params;
-  const pages =
-    detected === 'gif' || detected === 'webp'
-      ? ((await sharpFn(rawBuffer, { animated: true }).metadata()).pages ?? 1)
-      : 1;
+  const headerMeta = await sharpFn(rawBuffer, {
+    limitInputPixels: MAX_DECODED_PIXELS,
+  }).metadata();
+
+  const pages = detected === 'gif' || detected === 'webp' ? (headerMeta.pages ?? 1) : 1;
+  if (pages > MAX_ANIMATED_PAGES) {
+    throw new MediaValidationError(
+      `Animated image has ${pages} frames, exceeding the safe limit of ${MAX_ANIMATED_PAGES} frames. Trim the animation or use an external YouTube Embed instead.`,
+    );
+  }
+
+  const width = headerMeta.width ?? 0;
+  const frameHeight = headerMeta.pageHeight ?? headerMeta.height ?? 0;
+  const totalPixels = width * frameHeight * pages;
+  if (totalPixels > MAX_DECODED_PIXELS) {
+    throw new MediaValidationError(
+      `Image dimensions (${width}x${frameHeight} across ${pages} frame(s), ${(totalPixels / 1_000_000).toFixed(1)} MP) exceed the safe decoded pixel limit of ${MAX_DECODED_PIXELS / 1_000_000} MP.`,
+    );
+  }
+
   const isAnimated = pages > 1;
+  const sharpInputOpts = isAnimated
+    ? { animated: true, limitInputPixels: MAX_DECODED_PIXELS }
+    : { limitInputPixels: MAX_DECODED_PIXELS };
 
   let pipeline: ReturnType<typeof sharpNamespace>;
   let targetMeta: { mime: string; ext: string };
@@ -389,23 +410,23 @@ async function encodeRasterWithSharp(
   if (!optimize) {
     targetMeta = FORMAT_META[detected];
     if (detected === 'gif') {
-      pipeline = sharpFn(rawBuffer, { animated: true }).gif();
+      pipeline = sharpFn(rawBuffer, sharpInputOpts).gif();
     } else if (detected === 'webp') {
       pipeline = isAnimated
-        ? sharpFn(rawBuffer, { animated: true }).webp({ quality: 92 })
-        : sharpFn(rawBuffer).rotate().webp({ quality: 92 });
+        ? sharpFn(rawBuffer, sharpInputOpts).webp({ quality: 92 })
+        : sharpFn(rawBuffer, sharpInputOpts).rotate().webp({ quality: 92 });
     } else if (detected === 'png') {
-      pipeline = sharpFn(rawBuffer).rotate().png();
+      pipeline = sharpFn(rawBuffer, sharpInputOpts).rotate().png();
     } else {
-      pipeline = sharpFn(rawBuffer).rotate().jpeg({ quality: 92 });
+      pipeline = sharpFn(rawBuffer, sharpInputOpts).rotate().jpeg({ quality: 92 });
     }
   } else {
     targetMeta = FORMAT_META.webp;
     pipeline = isAnimated
-      ? sharpFn(rawBuffer, { animated: true })
+      ? sharpFn(rawBuffer, sharpInputOpts)
           .resize({ width: maxWidth, withoutEnlargement: true })
           .webp({ quality })
-      : sharpFn(rawBuffer)
+      : sharpFn(rawBuffer, sharpInputOpts)
           .rotate()
           .resize({ width: maxWidth, withoutEnlargement: true })
           .webp({ quality });

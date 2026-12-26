@@ -4,7 +4,7 @@ description: Research, write, optimize, and publish human-sounding, SEO-ready, G
 license: MIT
 metadata:
   author: Simo-Maro
-  version: "0.2.0"
+  version: "0.2.1"
 ---
 
 # Ghost Writing Skill

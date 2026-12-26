@@ -10,6 +10,8 @@ import type {
 
 export const GHOST_API_VERSION = 'v6.0';
 export const GHOST_MAX_PAGE_LIMIT = 100;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const UPLOAD_REQUEST_TIMEOUT_MS = 60_000;
 
 export class GhostApiError extends Error {
   readonly status: number;
@@ -29,6 +31,15 @@ export interface GhostClientOptions {
   ghostUrl: string;
   adminApiKey: string;
   fetch?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface FetchAllPagesResult<T> {
+  items: T[];
+  truncated: boolean;
+  total: number;
+  pagesFetched: number;
+  totalPages: number;
 }
 
 export interface ListQueryOptions {
@@ -46,11 +57,13 @@ export class GhostClient {
   private readonly baseUrl: string;
   private readonly adminApiKey: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
 
   constructor(options: GhostClientOptions) {
     this.baseUrl = `${options.ghostUrl.replace(/\/+$/, '')}/ghost/api/admin`;
     this.adminApiKey = options.adminApiKey;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
   private buildUrl(path: string, query?: Record<string, string | number | undefined>): string {
@@ -73,6 +86,7 @@ export class GhostClient {
       query?: Record<string, string | number | undefined>;
       json?: unknown;
       formData?: FormData;
+      timeoutMs?: number;
     } = {},
   ): Promise<T> {
     const url = this.buildUrl(path, options.query);
@@ -90,7 +104,25 @@ export class GhostClient {
       body = JSON.stringify(options.json);
     }
 
-    const response = await this.fetchImpl(url, { method, headers, body });
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers,
+        body,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        throw new GhostApiError(
+          `Ghost Admin API request timed out after ${timeoutMs}ms (${method} ${path})`,
+          504,
+          'TimeoutError',
+        );
+      }
+      throw err;
+    }
     if (response.status === 204) {
       return undefined as T;
     }
@@ -329,7 +361,7 @@ export class GhostClient {
     const data = await this.request<{ images: GhostImageUploadResult[] }>(
       'POST',
       '/images/upload/',
-      { formData },
+      { formData, timeoutMs: Math.max(this.timeoutMs, UPLOAD_REQUEST_TIMEOUT_MS) },
     );
     const uploaded = data.images[0];
     if (!uploaded) {
@@ -341,17 +373,33 @@ export class GhostClient {
   async fetchAllPages<T>(
     fetcher: (page: number) => Promise<{ items: T[]; pagination: GhostPagination }>,
     maxPages = 50,
-  ): Promise<T[]> {
+  ): Promise<FetchAllPagesResult<T>> {
     const all: T[] = [];
     let page = 1;
+    let pagesFetched = 0;
+    let lastPagination: GhostPagination | undefined;
+
     while (page <= maxPages) {
       const { items, pagination } = await fetcher(page);
       all.push(...items);
+      pagesFetched += 1;
+      lastPagination = pagination;
       if (!pagination.next || page >= pagination.pages) {
         break;
       }
       page = pagination.next;
     }
-    return all;
+
+    const totalPages = lastPagination?.pages ?? pagesFetched;
+    const total = lastPagination?.total ?? all.length;
+    const truncated = Boolean(lastPagination?.next) && pagesFetched < totalPages;
+
+    return {
+      items: all,
+      truncated,
+      total,
+      pagesFetched,
+      totalPages,
+    };
   }
 }
