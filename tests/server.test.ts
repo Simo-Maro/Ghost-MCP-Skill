@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../src/config.js';
 import { GhostApiError, GhostClient } from '../src/ghost/client.js';
-import { SERVER_INSTRUCTIONS } from '../src/server.js';
+import { SERVER_INSTRUCTIONS, SERVER_VERSION } from '../src/server.js';
 import {
   connectTestMcp,
   jsonResponse,
@@ -253,7 +253,7 @@ function makeSamplePost(overrides: Record<string, unknown> = {}) {
     custom_excerpt: 'A concise excerpt',
     codeinjection_head: null,
     codeinjection_foot: null,
-    custom_template: 'custom-feature.hbs',
+    custom_template: 'custom-feature',
     canonical_url: null,
     url: 'https://example.ghost.test/ghost-v6-guide/',
     og_image: null,
@@ -305,7 +305,7 @@ describe('Posts and Pages CRUD, slug lookup, custom_template, metadata-only upda
       expect(data.pagination.total).toBe(120);
       expect(data.posts[0]?.html).toBeUndefined();
       expect(data.posts[0]?.lexical).toBeUndefined();
-      expect(data.posts[0]?.custom_template).toBe('custom-feature.hbs');
+      expect(data.posts[0]?.custom_template).toBe('custom-feature');
       expect(data.posts[0]?.has_meta_description).toBe(true);
     } finally {
       await ctx.close();
@@ -344,7 +344,7 @@ describe('Posts and Pages CRUD, slug lookup, custom_template, metadata-only upda
       const post = (postRes.structuredContent as { post: Record<string, unknown> }).post;
       expect(post.html).toContain('Clean content');
       expect(post.lexical).toContain('root');
-      expect(post.custom_template).toBe('custom-feature.hbs');
+      expect(post.custom_template).toBe('custom-feature');
 
       const pageRes = await ctx.client.callTool({
         name: 'get_page',
@@ -366,7 +366,7 @@ describe('Posts and Pages CRUD, slug lookup, custom_template, metadata-only upda
     }
   });
 
-  it('create_post defaults to draft, sends ?source=html, preserves custom_template, and surfaces non-blocking warnings[]', async () => {
+  it('create_post defaults to draft, sends ?source=html, strips .hbs from custom_template, and surfaces non-blocking warnings[]', async () => {
     const ctx = await connectTestMcp({}, (req) => {
       const url = new URL(req.url);
       expect(req.method).toBe('POST');
@@ -374,7 +374,7 @@ describe('Posts and Pages CRUD, slug lookup, custom_template, metadata-only upda
       expect(url.searchParams.get('source')).toBe('html');
       const sent = JSON.parse(String(req.body)) as { posts: Array<Record<string, unknown>> };
       expect(sent.posts[0]?.status).toBe('draft');
-      expect(sent.posts[0]?.custom_template).toBe('custom-wide.hbs');
+      expect(sent.posts[0]?.custom_template).toBe('custom-wide');
       return jsonResponse({
         posts: [
           makeSamplePost({
@@ -382,7 +382,7 @@ describe('Posts and Pages CRUD, slug lookup, custom_template, metadata-only upda
             slug: 'Bad_Slug',
             meta_description: null,
             feature_image_alt: null,
-            custom_template: 'custom-wide.hbs',
+            custom_template: 'custom-wide',
             html: '<h1>Duplicate H1</h1><p><a href="https://example.com">click here</a><img src="/a.webp"></p>',
           }),
         ],
@@ -405,7 +405,7 @@ describe('Posts and Pages CRUD, slug lookup, custom_template, metadata-only upda
         post: Record<string, unknown>;
         warnings: Array<{ code: string }>;
       };
-      expect(data.post.custom_template).toBe('custom-wide.hbs');
+      expect(data.post.custom_template).toBe('custom-wide');
       const codes = data.warnings.map((w) => w.code);
       expect(codes).toEqual(
         expect.arrayContaining([
@@ -1256,6 +1256,252 @@ describe('audit_site_readiness robots.txt specificity and AbortSignal timeout', 
       expect(sitemapProbe?.note).toMatch(/Blocked cross-origin or unsafe redirect/i);
     } finally {
       await arCtx.close();
+    }
+  });
+
+  it('normalizes custom_template (.hbs stripping, preservation, null reset) across Posts and Pages', async () => {
+    const sentPayloads: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
+
+    const ctx = await connectTestMcp({}, (req) => {
+      const url = new URL(req.url);
+      if (req.method === 'GET' && url.pathname === '/ghost/api/admin/posts/post-1/') {
+        return jsonResponse({ posts: [makeSamplePost()] });
+      }
+      if (req.method === 'GET' && url.pathname === '/ghost/api/admin/pages/page-1/') {
+        return jsonResponse({ pages: [makeSamplePost({ id: 'page-1', slug: 'landing' })] });
+      }
+      const parsed = JSON.parse(String(req.body)) as {
+        posts?: Array<Record<string, unknown>>;
+        pages?: Array<Record<string, unknown>>;
+      };
+      const record = (parsed.posts?.[0] ?? parsed.pages?.[0] ?? {}) as Record<string, unknown>;
+      sentPayloads.push({ method: req.method, path: url.pathname, body: record });
+      if (url.pathname.includes('/pages/')) {
+        return jsonResponse({
+          pages: [makeSamplePost({ id: 'page-1', custom_template: (record.custom_template as string | null) ?? null })],
+        });
+      }
+      return jsonResponse({
+        posts: [makeSamplePost({ custom_template: (record.custom_template as string | null) ?? null })],
+      });
+    });
+
+    try {
+      const createPostHbs = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: { title: 'Post HBS', custom_template: 'custom-landing.hbs' },
+      });
+      expect(createPostHbs.isError).toBeFalsy();
+
+      const updatePostPlain = await ctx.client.callTool({
+        name: 'update_post',
+        arguments: {
+          id: 'post-1',
+          updated_at: '2026-11-21T10:00:00.000Z',
+          custom_template: 'custom-landing',
+        },
+      });
+      expect(updatePostPlain.isError).toBeFalsy();
+
+      const createPageUpper = await ctx.client.callTool({
+        name: 'create_page',
+        arguments: { title: 'Page HBS', custom_template: '  custom-full-width.HBS  ' },
+      });
+      expect(createPageUpper.isError).toBeFalsy();
+
+      const updatePageNull = await ctx.client.callTool({
+        name: 'update_page',
+        arguments: {
+          id: 'page-1',
+          updated_at: '2026-11-21T10:00:00.000Z',
+          custom_template: null,
+        },
+      });
+      expect(updatePageNull.isError).toBeFalsy();
+
+      const createPostEmpty = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: { title: 'Post Empty Template', custom_template: '  .hbs  ' },
+      });
+      expect(createPostEmpty.isError).toBeFalsy();
+
+      expect(sentPayloads.map((p) => p.body.custom_template)).toEqual([
+        'custom-landing',
+        'custom-landing',
+        'custom-full-width',
+        null,
+        null,
+      ]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('normalizes and forwards optional authors on Posts and Pages without changing omitted behavior', async () => {
+    const sentPayloads: Array<Record<string, unknown>> = [];
+
+    const ctx = await connectTestMcp({}, (req) => {
+      const url = new URL(req.url);
+      if (req.method === 'GET' && url.pathname === '/ghost/api/admin/posts/post-1/') {
+        return jsonResponse({ posts: [makeSamplePost()] });
+      }
+      if (req.method === 'GET' && url.pathname === '/ghost/api/admin/pages/page-1/') {
+        return jsonResponse({ pages: [makeSamplePost({ id: 'page-1' })] });
+      }
+      const parsed = JSON.parse(String(req.body)) as {
+        posts?: Array<Record<string, unknown>>;
+        pages?: Array<Record<string, unknown>>;
+      };
+      const record = (parsed.posts?.[0] ?? parsed.pages?.[0] ?? {}) as Record<string, unknown>;
+      sentPayloads.push(record);
+      return jsonResponse(
+        url.pathname.includes('/pages/')
+          ? { pages: [makeSamplePost({ id: 'page-1' })] }
+          : { posts: [makeSamplePost()] },
+      );
+    });
+
+    try {
+      // 1. create_post with mixed email string + object refs
+      const cp = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'Multi-Author Post',
+          authors: [
+            'alice@example.com',
+            { id: 'author-2' },
+            { slug: 'bob-editor' },
+            { email: 'carol@example.com' },
+          ],
+        },
+      });
+      expect(cp.isError).toBeFalsy();
+
+      // 2. update_post with authors
+      const up = await ctx.client.callTool({
+        name: 'update_post',
+        arguments: {
+          id: 'post-1',
+          updated_at: '2026-11-21T10:00:00.000Z',
+          authors: [{ slug: 'jane-doe' }],
+        },
+      });
+      expect(up.isError).toBeFalsy();
+
+      // 3. create_page with email string author
+      const cpg = await ctx.client.callTool({
+        name: 'create_page',
+        arguments: {
+          title: 'Multi-Author Page',
+          authors: ['editor@example.com'],
+        },
+      });
+      expect(cpg.isError).toBeFalsy();
+
+      // 4. update_page omitting authors -> must NOT send authors key
+      const upg = await ctx.client.callTool({
+        name: 'update_page',
+        arguments: {
+          id: 'page-1',
+          updated_at: '2026-11-21T10:00:00.000Z',
+          meta_title: 'Keep Existing Authors',
+        },
+      });
+      expect(upg.isError).toBeFalsy();
+
+      // 5. Empty author object {} must be rejected by input schema
+      const badAuthor = await ctx.client.callTool({
+        name: 'create_post',
+        arguments: {
+          title: 'Invalid Author',
+          authors: [{}],
+        },
+      });
+      expect(badAuthor.isError).toBe(true);
+
+      expect(sentPayloads).toHaveLength(4);
+      expect(sentPayloads[0]?.authors).toEqual([
+        { email: 'alice@example.com' },
+        { id: 'author-2' },
+        { slug: 'bob-editor' },
+        { email: 'carol@example.com' },
+      ]);
+      expect(sentPayloads[1]?.authors).toEqual([{ slug: 'jane-doe' }]);
+      expect(sentPayloads[2]?.authors).toEqual([{ email: 'editor@example.com' }]);
+      expect('authors' in (sentPayloads[3] ?? {})).toBe(false);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('sends explicit ghost-cms-mcp User-Agent header on audit_site_readiness live probes and documents NQL title search', async () => {
+    const probeUserAgents: Record<string, string | null> = {};
+    const probeAccepts: Record<string, string | null> = {};
+
+    const ctx = await connectTestMcp({}, (req) => {
+      const url = new URL(req.url);
+      if (url.pathname === '/ghost/api/admin/site/') {
+        return jsonResponse({
+          site: {
+            title: 'UA Test Site',
+            description: null,
+            url: 'https://example.ghost.test/',
+            logo: null,
+            icon: null,
+            version: '6.77.0',
+          },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/posts/') {
+        return jsonResponse({
+          posts: [],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 0, next: null, prev: null } },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/pages/') {
+        return jsonResponse({
+          pages: [],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 0, next: null, prev: null } },
+        });
+      }
+      if (url.pathname === '/ghost/api/admin/tags/') {
+        return jsonResponse({
+          tags: [],
+          meta: { pagination: { page: 1, limit: 100, pages: 1, total: 0, next: null, prev: null } },
+        });
+      }
+      if (['/robots.txt', '/sitemap.xml', '/ads.txt'].includes(url.pathname)) {
+        probeUserAgents[url.pathname] = req.headers.get('user-agent');
+        probeAccepts[url.pathname] = req.headers.get('accept');
+        return new Response('ok', { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      const auditRes = await ctx.client.callTool({
+        name: 'audit_site_readiness',
+        arguments: { checkLiveEndpoints: true },
+      });
+      expect(auditRes.isError).toBeFalsy();
+      for (const ep of ['/robots.txt', '/sitemap.xml', '/ads.txt']) {
+        expect(probeUserAgents[ep]).toBe(`ghost-cms-mcp/${SERVER_VERSION}`);
+        expect(probeAccepts[ep]).toContain('text/plain');
+      }
+
+      const { tools } = await ctx.client.listTools();
+      const listPosts = tools.find((t) => t.name === 'list_posts');
+      const listPages = tools.find((t) => t.name === 'list_pages');
+      const postFilterDesc = (
+        listPosts?.inputSchema?.properties as Record<string, { description?: string }> | undefined
+      )?.filter?.description;
+      const pageFilterDesc = (
+        listPages?.inputSchema?.properties as Record<string, { description?: string }> | undefined
+      )?.filter?.description;
+      expect(postFilterDesc).toContain("title:~'keyword'");
+      expect(pageFilterDesc).toContain("title:~'keyword'");
+    } finally {
+      await ctx.close();
     }
   });
 });

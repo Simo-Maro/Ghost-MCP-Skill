@@ -10,6 +10,8 @@ import {
 import {
   errorResult,
   formatsParamFor,
+  normalizeAuthorInputs,
+  normalizeCustomTemplate,
   normalizeTagInputs,
   okResult,
   pickDefined,
@@ -46,7 +48,12 @@ export function registerPageTools(
       inputSchema: z.object({
         page: z.number().int().min(1).optional().default(1),
         limit: z.number().int().min(1).max(100).optional().default(15),
-        filter: z.string().optional().describe('Optional Ghost NQL filter.'),
+        filter: z
+          .string()
+          .optional()
+          .describe(
+            'Optional Ghost NQL filter (e.g. "status:published", "status:draft", or "status:published+title:~\'keyword\'").',
+          ),
         order: z.string().optional().describe('Optional Ghost sort order.'),
       }),
       outputSchema: z.object({
@@ -155,6 +162,8 @@ export function registerPageTools(
           ...args,
           status: targetStatus,
           tags: normalizeTagInputs(args.tags),
+          authors: normalizeAuthorInputs(args.authors),
+          custom_template: normalizeCustomTemplate(args.custom_template),
         });
         const sourceHtml = args.html !== undefined;
         const created = await client.createPage(payload, sourceHtml);
@@ -242,6 +251,8 @@ export function registerPageTools(
         const payload = pickDefined({
           ...rest,
           tags: normalizeTagInputs(rest.tags),
+          authors: normalizeAuthorInputs(rest.authors),
+          custom_template: normalizeCustomTemplate(rest.custom_template),
         });
         const sourceHtml = args.html !== undefined;
         const updated = await client.updatePage(id, payload, sourceHtml);

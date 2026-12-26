@@ -94,6 +94,19 @@ export const tagInputSchema = z.union([
   }),
 ]);
 
+export const authorInputSchema = z.union([
+  z.string().trim().min(1),
+  z
+    .object({
+      id: z.string().trim().min(1).optional(),
+      slug: z.string().trim().min(1).optional(),
+      email: z.string().trim().min(1).optional(),
+    })
+    .refine((author) => Boolean(author.id || author.slug || author.email), {
+      message: 'Author object must specify at least one of "id", "slug", or "email".',
+    }),
+]);
+
 export const contentFormatSchema = z
   .enum(['html', 'lexical', 'both', 'metadata_only'])
   .default('html');
@@ -123,6 +136,12 @@ export const contentWriteFieldsShape = {
     .array(tagInputSchema)
     .optional()
     .describe('Tags to attach (tag names such as "SEO" or "#internal-tag", or tag objects).'),
+  authors: z
+    .array(authorInputSchema)
+    .optional()
+    .describe(
+      'Optional authors to assign (author email strings or objects with at least one of id, slug, or email). Replaces existing authors when provided on update; omit to keep existing authors unchanged.',
+    ),
   custom_excerpt: z.string().nullable().optional().describe('Custom excerpt (max 300 chars).'),
   feature_image: z.string().nullable().optional().describe('Feature Image URL.'),
   feature_image_alt: z.string().nullable().optional().describe('Feature Image alt text (max 191 chars).'),
@@ -131,7 +150,9 @@ export const contentWriteFieldsShape = {
     .string()
     .nullable()
     .optional()
-    .describe('Custom theme template filename (e.g. "custom-landing.hbs") or null for default.'),
+    .describe(
+      'Custom theme template name without the .hbs extension (e.g. "custom-landing") or null for default.',
+    ),
   canonical_url: z.string().nullable().optional().describe('Canonical URL (valid http/https URL).'),
   meta_title: z.string().nullable().optional().describe('SEO meta title (max 300 chars).'),
   meta_description: z.string().nullable().optional().describe('SEO meta description (max 500 chars).'),

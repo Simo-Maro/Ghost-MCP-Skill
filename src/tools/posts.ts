@@ -10,6 +10,8 @@ import {
 import {
   errorResult,
   formatsParamFor,
+  normalizeAuthorInputs,
+  normalizeCustomTemplate,
   normalizeTagInputs,
   okResult,
   pickDefined,
@@ -42,7 +44,9 @@ export function registerPostTools(
         filter: z
           .string()
           .optional()
-          .describe('Optional Ghost NQL filter (e.g. "status:draft", "tag:seo").'),
+          .describe(
+            'Optional Ghost NQL filter (e.g. "status:draft", "tag:seo", or "status:published+title:~\'keyword\'").',
+          ),
         order: z
           .string()
           .optional()
@@ -153,6 +157,8 @@ export function registerPostTools(
           ...args,
           status: targetStatus,
           tags: normalizeTagInputs(args.tags),
+          authors: normalizeAuthorInputs(args.authors),
+          custom_template: normalizeCustomTemplate(args.custom_template),
         });
         const sourceHtml = args.html !== undefined;
         const created = await client.createPost(payload, sourceHtml);
@@ -239,6 +245,8 @@ export function registerPostTools(
         const payload = pickDefined({
           ...rest,
           tags: normalizeTagInputs(rest.tags),
+          authors: normalizeAuthorInputs(rest.authors),
+          custom_template: normalizeCustomTemplate(rest.custom_template),
         });
         const sourceHtml = args.html !== undefined;
         const updated = await client.updatePost(id, payload, sourceHtml);

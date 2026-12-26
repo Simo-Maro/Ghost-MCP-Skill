@@ -1,5 +1,6 @@
 import type { GhostClient } from '../ghost/client.js';
 import type { GhostAuthor, GhostPage, GhostPost, GhostTag } from '../ghost/types.js';
+import { SERVER_NAME, SERVER_VERSION } from '../version.js';
 
 export type AuditSeverity = 'blocker' | 'warning' | 'info';
 
@@ -374,7 +375,10 @@ async function probeEndpoint(
         method: 'GET',
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
-        headers: { Accept: 'text/plain, application/xml, text/xml, */*' },
+        headers: {
+          Accept: 'text/plain, application/xml, text/xml, */*',
+          'User-Agent': `${SERVER_NAME}/${SERVER_VERSION}`,
+        },
       });
 
       if (REDIRECT_STATUSES.has(res.status)) {

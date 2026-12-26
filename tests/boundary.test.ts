@@ -43,6 +43,7 @@ describe('Boundary smoke checks: stdio CLI, skill validator, and tarball hygiene
       expect(tools).toHaveLength(8);
       expect(tools[0]?.name).toBe('get_site_info');
       expect(tools[1]?.name).toBe('audit_site_readiness');
+      expect(stderrText).toContain(`[ghost-cms-mcp v${SERVER_VERSION}]`);
       expect(stderrText).toContain('mode: read-only');
       expect(stderrText).not.toContain(TEST_API_KEY);
     } finally {

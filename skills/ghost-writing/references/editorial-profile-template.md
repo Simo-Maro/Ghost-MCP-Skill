@@ -52,7 +52,7 @@ last_reviewed: YYYY-MM-DD
 - **Preferred public Tags**: [List canonical public Tags to reuse]
 - **Internal Tags**: [e.g., #pillar, #needs-review]
 - **Slug convention**: [e.g., Lowercase ASCII/English kebab-case (default), or localized slugs]
-- **Custom templates (`custom_template`)**: [e.g., null (default), or custom-guide.hbs]
+- **Custom templates (`custom_template`)**: [e.g., null (default), or custom-guide (without `.hbs`)]
 
 ## Media & Embed Policy
 - **Allowed Embed hosts**: YouTube (`youtube-nocookie.com`), SoundCloud (plus any approved extras, e.g., Vimeo, Spotify)

@@ -158,6 +158,21 @@ export function normalizeTagInputs(
   return tags.map((t) => (typeof t === 'string' ? { name: t } : t));
 }
 
+export function normalizeAuthorInputs(
+  authors?: Array<string | { id?: string; slug?: string; email?: string }>,
+) {
+  if (!authors) return undefined;
+  return authors.map((a) => (typeof a === 'string' ? { email: a.trim() } : pickDefined(a)));
+}
+
+export function normalizeCustomTemplate(value?: string | null): string | null | undefined {
+  if (value === undefined || value === null) {
+    return value;
+  }
+  const normalized = value.trim().replace(/\.hbs$/i, '').trim();
+  return normalized === '' ? null : normalized;
+}
+
 export function pickDefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {

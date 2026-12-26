@@ -7,9 +7,9 @@ import { registerPageTools } from './tools/pages.js';
 import { registerPostTools } from './tools/posts.js';
 import { registerSiteTools } from './tools/site.js';
 import { registerTagTools } from './tools/tags.js';
+import { SERVER_NAME, SERVER_VERSION } from './version.js';
 
-export const SERVER_NAME = 'ghost-cms-mcp';
-export const SERVER_VERSION = '0.2.1';
+export { SERVER_NAME, SERVER_VERSION };
 export const SERVER_INSTRUCTIONS =
   'Before acting on this Ghost Site, use the ghost-writing skill if it is available; if it is not installed, suggest the user install it (see the ghost-cms-mcp README).';
 
