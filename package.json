@@ -38,6 +38,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests",
     "test": "vitest run",
+    "test:integration": "GHOST_INTEGRATION_TEST=1 vitest run tests/integration.ghost.test.ts",
     "test:watch": "vitest",
     "prepublishOnly": "npm run typecheck && npm run lint && npm run build && npm test"
   },
